@@ -1,0 +1,495 @@
+"""Inefficiency radar for Base: read-only, never trades.
+
+Every block it reads the price events of all DEX pools (Uniswap V2/V3/V4, Aerodrome, Slipstream, Pancake V3),
+keeps a constant-product view of each pool, and for every token pair with two or more pools computes the
+best two-pool arbitrage after fees. It records:
+
+  gaps     a pair whose best arbitrage exceeds RADAR_MIN_PROFIT_USD at the end of a block: when it opened,
+           how long it stayed open, its peak size, and whether an arbitrage transaction or ordinary trading
+           closed it. Gaps that stay open for long are the interesting ones: nobody is competing there
+           (or the token cannot really be traded: transfer tax, honeypot, model error).
+  arbs     transactions that traded two pools of one pair in opposite directions in the same transaction:
+           who competes on which pairs, and whether they act inside the block (no gap ever seen at a block
+           boundary) or after a visible gap.
+  created  new pools as factories create them, to see how young pools behave.
+
+Run:    python -m radar.scan            (Ctrl+C to stop; resumes from the last block it saw if under 2 min old)
+Report: python -m radar.report
+Data:   logs/radar.sqlite, logs/radar_status.json
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import os
+import signal
+import sqlite3
+import time
+from collections import defaultdict
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Dict, List, Optional, Set, Tuple
+
+from eth_abi import decode, encode
+from eth_utils import keccak
+
+from radar import amm
+from radar.chain import (
+    CREATE_TOPICS, INIT_V4, NATIVE, POOL_CREATED_V3, PRICE_TOPICS, SEL, STABLES, USDC, V4_POOL_MANAGER,
+    V4_POSITION_MANAGER, WETH, Rpc,
+)
+
+logger = logging.getLogger("radar")
+
+LOGS_DIR = Path("logs")
+DB_PATH = LOGS_DIR / "radar.sqlite"
+STATUS_PATH = LOGS_DIR / "radar_status.json"
+
+MIN_PROFIT_USD = float(os.getenv("RADAR_MIN_PROFIT_USD", 1.0))     # gap threshold, after pool fees, before gas
+MIN_DEPTH_USD = float(os.getenv("RADAR_MIN_DEPTH_USD", 2000))      # ignore pools thinner than this (one side)
+BLOCK_S = float(os.getenv("RADAR_BLOCK_S", 0.2))                  # Base block time (0.2 s since 2026; was 2 s)
+EXPIRE_BLOCKS = int(float(os.getenv("RADAR_EXPIRE_S", 1800)) / BLOCK_S)   # open 30 min: close as "expired", then cool down
+COOLDOWN_BLOCKS = int(float(os.getenv("RADAR_COOLDOWN_S", 3600)) / BLOCK_S)
+MAX_LAG = int(float(os.getenv("RADAR_MAX_LAG_S", 120)) / BLOCK_S)       # 2 min behind: skip to the chain head
+MAX_RANGE = int(os.getenv("RADAR_MAX_RANGE", 50))                 # blocks per eth_getLogs (10 s of chain)
+POLL_S = float(os.getenv("RADAR_POLL_S", 5))                      # wait between fetches once caught up
+V2_DEFAULT_FEE = 0.003                                             # Uniswap V2 forks; real fee varies by fork
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS tokens (addr TEXT PRIMARY KEY, symbol TEXT, decimals INTEGER);
+CREATE TABLE IF NOT EXISTS pools (addr TEXT PRIMARY KEY, kind TEXT, token0 TEXT, token1 TEXT, fee REAL,
+    fee_known INTEGER, stable INTEGER, hooks TEXT, ok INTEGER, first_seen_block INTEGER, created_block INTEGER);
+CREATE TABLE IF NOT EXISTS gaps (id INTEGER PRIMARY KEY, token_a TEXT, token_b TEXT, buy_pool TEXT, sell_pool TEXT,
+    open_block INTEGER, close_block INTEGER, blocks_open INTEGER, open_profit_usd REAL, max_profit_usd REAL,
+    outcome TEXT, closer_tx TEXT, closer_from TEXT, closer_to TEXT, approx INTEGER, opened_at TEXT);
+CREATE TABLE IF NOT EXISTS arbs (tx TEXT, block INTEGER, token_a TEXT, token_b TEXT, pools TEXT, sender TEXT,
+    to_addr TEXT, gap_seen INTEGER, PRIMARY KEY (tx, token_a, token_b));
+CREATE TABLE IF NOT EXISTS created (pool TEXT PRIMARY KEY, kind TEXT, block INTEGER, token0 TEXT, token1 TEXT);
+"""
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def canon(token: str) -> str:
+    """Native ETH (Uniswap V4) and WETH are the same asset for arbitrage purposes."""
+    return WETH if token == NATIVE else token
+
+
+class Radar:
+    def __init__(self, rpc: Rpc, db_path: Path = DB_PATH) -> None:
+        self.rpc = rpc
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        self.db = sqlite3.connect(db_path)
+        self.db.executescript(SCHEMA)
+        self.tokens: Dict[str, dict] = {r[0]: {"symbol": r[1], "decimals": r[2]} for r in self.db.execute("SELECT * FROM tokens")}
+        self.pools: Dict[str, dict] = {}
+        self.pair_pools: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
+        for r in self.db.execute("SELECT addr, kind, token0, token1, fee, fee_known, stable, hooks, ok, created_block FROM pools"):
+            self._index_pool({"addr": r[0], "kind": r[1], "token0": r[2], "token1": r[3], "fee": r[4], "fee_known": r[5],
+                              "stable": r[6], "hooks": r[7], "ok": r[8], "created_block": r[9]})
+        self.state: Dict[str, Tuple[float, float]] = {}       # pool -> (reserve0, reserve1) raw, pool's own order
+        self.open_gaps: Dict[Tuple[str, str], dict] = {}
+        self.cooldown: Dict[Tuple[str, str], int] = {}
+        self.counters = defaultdict(int)
+        self.last_block = int((self.db.execute("SELECT v FROM meta WHERE k='last_block'").fetchone() or ["0"])[0])
+        self.started_at = now_iso()
+        self._usd_cache: Dict[str, Optional[float]] = {}
+        self.running = True
+
+    # -- registry --------------------------------------------------------------------------------
+    def _index_pool(self, p: dict) -> None:
+        self.pools[p["addr"]] = p
+        if p.get("ok") and p.get("token0") and p.get("token1"):
+            a, b = sorted((canon(p["token0"]), canon(p["token1"])))
+            if a != b:
+                p["pair"] = (a, b)
+                p["flip"] = canon(p["token0"]) != a
+                self.pair_pools[(a, b)].add(p["addr"])
+
+    def _save_pool(self, p: dict, block: int) -> None:
+        self.db.execute("INSERT OR REPLACE INTO pools VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                        (p["addr"], p["kind"], p.get("token0"), p.get("token1"), p.get("fee"), p.get("fee_known", 0),
+                         p.get("stable", 0), p.get("hooks"), p.get("ok", 0), block, p.get("created_block")))
+        self._index_pool(p)
+
+    def register(self, new: Dict[str, str], block: int) -> None:
+        """Fetch metadata (and current state, where cheap) of pools seen for the first time."""
+        v4 = [a for a, k in new.items() if k == "v4"]
+        other = [(a, k) for a, k in new.items() if k != "v4"]
+        calls, plan = [], []
+        for addr, kind in other:
+            names = ["token0", "token1"] + (["fee", "slot0", "liquidity"] if kind in ("v3", "pcs3") else ["getReserves"])
+            if kind == "sol":
+                names += ["stable", "factory"]
+            for n in names:
+                calls.append(self.rpc.eth_call(addr, "0x" + SEL[n]))
+                plan.append((addr, n))
+        for pid in v4:
+            calls.append(self.rpc.eth_call(V4_POSITION_MANAGER, "0x" + SEL["poolKeys"] + pid[2:52] + "0" * 14))
+            plan.append((pid, "poolKeys"))
+        res: Dict[str, dict] = defaultdict(dict)
+        for (addr, n), out in zip(plan, self.rpc.batch(calls)):
+            res[addr][n] = out if out and out != "0x" else None
+
+        fee_calls, fee_plan = [], []
+        for addr, kind in other:
+            r = res[addr]
+            created = self.db.execute("SELECT block FROM created WHERE pool=?", (addr,)).fetchone()
+            p = {"addr": addr, "kind": kind, "ok": 0, "created_block": created[0] if created else None}
+            try:
+                p["token0"] = amm.word_address(amm.words(r["token0"])[0])
+                p["token1"] = amm.word_address(amm.words(r["token1"])[0])
+                if kind in ("v3", "pcs3"):
+                    p["fee"], p["fee_known"] = amm.words(r["fee"])[0] / 1e6, 1
+                    sqrt_p = amm.words(r["slot0"])[0]
+                    liq = amm.words(r["liquidity"])[0]
+                    self.state[addr] = amm.v3_virtual_reserves(sqrt_p, liq)
+                else:
+                    w = amm.words(r["getReserves"])
+                    self.state[addr] = (float(w[0]), float(w[1]))
+                    p["fee"], p["fee_known"] = V2_DEFAULT_FEE, 0
+                if kind == "sol":
+                    p["stable"] = amm.words(r["stable"])[0] if r.get("stable") else 0
+                    if r.get("factory"):
+                        factory = amm.word_address(amm.words(r["factory"])[0])
+                        data = "0x" + SEL["getFee"] + encode(["address", "bool"], [addr, bool(p["stable"])]).hex()
+                        fee_calls.append(self.rpc.eth_call(factory, data))
+                        fee_plan.append(p)
+                p["ok"] = 1
+            except (TypeError, KeyError, IndexError, ValueError):
+                self.counters["pools_unreadable"] += 1
+            self._save_pool(p, block)
+        for p, out in zip(fee_plan, self.rpc.batch(fee_calls) if fee_calls else []):
+            if out and out != "0x":
+                bps = amm.words(out)[0]
+                if 0 < bps < 1000:  # Aerodrome/Velodrome factories return basis points
+                    p["fee"], p["fee_known"] = bps / 10_000, 1
+                    self._save_pool(p, block)
+        for pid in v4:
+            out = res[pid].get("poolKeys")
+            p = {"addr": pid, "kind": "v4", "ok": 0}
+            if out:
+                key = decode(["address", "address", "uint24", "int24", "address"], bytes.fromhex(out[2:]))
+                if "0x" + keccak(encode(["address", "address", "uint24", "int24", "address"], list(key))).hex() == pid:
+                    p.update(token0=key[0].lower(), token1=key[1].lower(), hooks=key[4].lower(), ok=1,
+                             fee=None if key[2] & 0x800000 else key[2] / 1e6, fee_known=0 if key[2] & 0x800000 else 1)
+            if not p["ok"]:
+                self.counters["v4_unresolved"] += 1
+            self._save_pool(p, block)
+        self._register_tokens(block)
+
+    def _register_tokens(self, block: int) -> None:
+        missing = {canon(t) for p in self.pools.values() if p.get("ok") for t in (p.get("token0"), p.get("token1")) if t} - set(self.tokens)
+        missing.discard(None)
+        if not missing:
+            return
+        missing = sorted(missing)
+        calls = [c for t in missing for c in (self.rpc.eth_call(t, "0x" + SEL["decimals"]), self.rpc.eth_call(t, "0x" + SEL["symbol"]))]
+        out = self.rpc.batch(calls)
+        for i, t in enumerate(missing):
+            dec, sym = out[2 * i], out[2 * i + 1]
+            decimals = amm.words(dec)[0] if dec and dec != "0x" else None
+            symbol = _decode_symbol(sym)
+            if decimals is None or decimals > 36:
+                decimals = None
+            self.tokens[t] = {"symbol": symbol, "decimals": decimals}
+            self.db.execute("INSERT OR REPLACE INTO tokens VALUES (?,?,?)", (t, symbol, decimals))
+
+    # -- prices ----------------------------------------------------------------------------------
+    def oriented(self, addr: str) -> Optional[Tuple[float, float, float]]:
+        """(reserve of pair token a, reserve of pair token b, 1 - fee) or None if unusable."""
+        p = self.pools.get(addr)
+        st = self.state.get(addr)
+        if not p or not st or not p.get("pair") or p.get("stable") or p.get("fee") is None:
+            return None
+        x, y = st
+        if p["flip"]:
+            x, y = y, x
+        return x, y, 1.0 - p["fee"]
+
+    def _price_in(self, token: str, quote: str) -> Optional[float]:
+        """Human units of `quote` per 1 `token`, from the deepest pool of that pair."""
+        pair = tuple(sorted((token, quote)))
+        best, best_depth = None, 0.0
+        dt, dq = self.tokens.get(token, {}).get("decimals"), self.tokens.get(quote, {}).get("decimals")
+        if dt is None or dq is None:
+            return None
+        for addr in self.pair_pools.get(pair, ()):
+            o = self.oriented(addr)
+            if not o:
+                continue
+            ra, rb, _ = o
+            r_tok, r_q = (ra, rb) if pair[0] == token else (rb, ra)
+            if r_tok <= 0 or r_q <= best_depth:
+                continue
+            best, best_depth = (r_q / 10 ** dq) / (r_tok / 10 ** dt), r_q
+        return best
+
+    def usd(self, token: str) -> Optional[float]:
+        if token in self._usd_cache:
+            return self._usd_cache[token]
+        if token in STABLES:
+            v = 1.0
+        elif token == WETH:
+            v = self._price_in(WETH, USDC)
+        else:
+            v = self._price_in(token, USDC)
+            if v is None:
+                eth, weth_usd = self._price_in(token, WETH), self.usd(WETH)
+                v = eth * weth_usd if eth and weth_usd else None
+        self._usd_cache[token] = v
+        return v
+
+    def depth_usd(self, addr: str) -> float:
+        p, o = self.pools[addr], self.oriented(addr)
+        if not o:
+            return 0.0
+        best = 0.0
+        for token, reserve in zip(p["pair"], o[:2]):
+            dec, px = self.tokens.get(token, {}).get("decimals"), self.usd(token)
+            if dec is not None and px:
+                best = max(best, reserve / 10 ** dec * px)
+        return best
+
+    def pair_gap(self, pair: Tuple[str, str]) -> Optional[dict]:
+        a, b = pair
+        da, db = self.tokens.get(a, {}).get("decimals"), self.tokens.get(b, {}).get("decimals")
+        if da is None or db is None:
+            return None
+        usable = [p for p in self.pair_pools.get(pair, ()) if self.oriented(p) and self.depth_usd(p) >= MIN_DEPTH_USD]
+        best = None
+        for i in range(len(usable)):
+            for j in range(i + 1, len(usable)):
+                pi, pj = self.oriented(usable[i]), self.oriented(usable[j])
+                arb = amm.best_arb(pi, pj)
+                if not arb:
+                    continue
+                if self.usd(a):
+                    profit = arb["profit0"] / 10 ** da * self.usd(a)
+                elif self.usd(b):
+                    profit = arb["profit0"] * amm.mid_price(pi[0], pi[1]) / 10 ** db * self.usd(b)
+                else:
+                    continue
+                if not best or profit > best["profit_usd"]:
+                    pools = (usable[i], usable[j])
+                    best = {"profit_usd": profit, "buy_pool": pools[arb["buy"]], "sell_pool": pools[arb["sell"]],
+                            "approx": int(any(self.pools[p]["kind"] in ("v3", "pcs3", "v4") for p in pools))}
+        return best
+
+    # -- per block -------------------------------------------------------------------------------
+    def process(self, logs: List[dict]) -> None:
+        by_block: Dict[int, List[dict]] = defaultdict(list)
+        new: Dict[str, str] = {}
+        for lg in logs:
+            if not lg.get("topics"):
+                continue
+            t0, addr = lg["topics"][0], lg["address"].lower()
+            kind = PRICE_TOPICS.get(t0)
+            if kind == "v4":
+                if addr != V4_POOL_MANAGER:
+                    continue
+                addr = lg["topics"][1]
+            if t0 == INIT_V4 and addr != V4_POOL_MANAGER:
+                continue
+            by_block[int(lg["blockNumber"], 16)].append(lg)
+            if kind and addr not in self.pools:
+                new[addr] = kind
+        for bn in sorted(by_block):
+            block_logs = sorted(by_block[bn], key=lambda l: int(l["logIndex"], 16))
+            self._creations(bn, block_logs)
+            todo = {a: k for a, k in new.items() if a not in self.pools}
+            if todo:
+                self.register(todo, bn)
+            self._block(bn, block_logs)
+            self.last_block = bn
+        self.db.execute("INSERT OR REPLACE INTO meta VALUES ('last_block', ?)", (str(self.last_block),))
+        self.db.commit()
+
+    def _creations(self, bn: int, logs: List[dict]) -> None:
+        for lg in logs:
+            kind = CREATE_TOPICS.get(lg["topics"][0])
+            if not kind:
+                continue
+            try:
+                t0 = amm.word_address(int(lg["topics"][1], 16)) if kind != "v4" else amm.word_address(int(lg["topics"][2], 16))
+                t1 = amm.word_address(int(lg["topics"][2], 16)) if kind != "v4" else amm.word_address(int(lg["topics"][3], 16))
+                w = amm.words(lg["data"])
+                if kind == "v4":
+                    pool = lg["topics"][1]
+                    fee, hooks = w[0], amm.word_address(w[2])
+                    p = {"addr": pool, "kind": "v4", "token0": t0, "token1": t1, "hooks": hooks, "ok": 1, "created_block": bn,
+                         "fee": None if fee & 0x800000 else fee / 1e6, "fee_known": 0 if fee & 0x800000 else 1}
+                    self._save_pool(p, bn)
+                    self.state[pool] = (0.0, 0.0)
+                else:
+                    # Uniswap/Pancake V3: data = (tickSpacing, pool); V2, Solidly and Slipstream: pool first
+                    pool = amm.word_address(w[1] if lg["topics"][0] == POOL_CREATED_V3 else w[0])
+                self.db.execute("INSERT OR IGNORE INTO created VALUES (?,?,?,?,?)", (pool, kind, bn, t0, t1))
+                self.counters["pools_created"] += 1
+            except (IndexError, ValueError):
+                continue
+        self._register_tokens(bn)
+
+    def _block(self, bn: int, logs: List[dict]) -> None:
+        self._usd_cache = {}
+        touched: Set[Tuple[str, str]] = set()
+        per_tx: Dict[str, List[Tuple[str, int]]] = defaultdict(list)   # tx -> [(pool, +1 if pool received token a)]
+        for lg in logs:
+            t0 = lg["topics"][0]
+            kind = PRICE_TOPICS.get(t0)
+            if not kind:
+                continue
+            addr = lg["topics"][1] if kind == "v4" else lg["address"].lower()
+            p = self.pools.get(addr)
+            if not p or not p.get("ok"):
+                continue
+            w = amm.words(lg["data"])
+            prev = self.state.get(addr)
+            if kind in ("v2", "sol"):
+                new = (float(w[0]), float(w[1]))
+                in0 = (new[0] > prev[0]) if prev else None
+            elif kind in ("v3", "pcs3"):
+                new = amm.v3_virtual_reserves(w[2], w[3])
+                in0 = amm.signed(w[0]) > 0
+            else:  # v4: amounts are the swapper's deltas, negative = paid into the pool
+                new = amm.v3_virtual_reserves(w[2], w[3])
+                in0 = amm.signed(w[0], 128) < 0
+                p["fee"] = w[5] / 1e6
+            self.state[addr] = new
+            self.counters["swaps"] += 1
+            if p.get("pair"):
+                touched.add(p["pair"])
+                if in0 is not None:
+                    received_a = in0 != p["flip"]
+                    per_tx[lg["transactionHash"]].append((addr, 1 if received_a else -1))
+
+        arbs = self._arbs(bn, per_tx)
+        for pair in touched:
+            if self.cooldown.get(pair, 0) > bn:
+                continue
+            gap = self.pair_gap(pair)
+            opened = self.open_gaps.get(pair)
+            above = gap is not None and gap["profit_usd"] >= MIN_PROFIT_USD
+            if above and not opened:
+                self.open_gaps[pair] = {"open_block": bn, "open_profit": gap["profit_usd"], "max_profit": gap["profit_usd"],
+                                        "buy_pool": gap["buy_pool"], "sell_pool": gap["sell_pool"], "approx": gap["approx"],
+                                        "opened_at": now_iso()}
+                self.counters["gaps_opened"] += 1
+            elif above and opened:
+                opened["max_profit"] = max(opened["max_profit"], gap["profit_usd"])
+            elif opened and not above:
+                self._close(pair, bn, arbs.get(pair))
+        for pair, g in list(self.open_gaps.items()):
+            if bn - g["open_block"] >= EXPIRE_BLOCKS:
+                self._close(pair, bn, None, outcome="expired")
+                self.cooldown[pair] = bn + COOLDOWN_BLOCKS
+
+    def _arbs(self, bn: int, per_tx: Dict[str, List[Tuple[str, int]]]) -> Dict[Tuple[str, str], dict]:
+        found: Dict[Tuple[str, str], dict] = {}
+        rows = []
+        for tx, hits in per_tx.items():
+            by_pair: Dict[Tuple[str, str], Dict[int, Set[str]]] = defaultdict(lambda: defaultdict(set))
+            for addr, direction in hits:
+                by_pair[self.pools[addr]["pair"]][direction].add(addr)
+            for pair, dirs in by_pair.items():
+                if dirs[1] and dirs[-1]:
+                    rows.append([tx, bn, pair, sorted(dirs[1] | dirs[-1]), pair in self.open_gaps])
+        if not rows:
+            return found
+        txs = sorted({r[0] for r in rows})
+        info = dict(zip(txs, self.rpc.batch([("eth_getTransactionByHash", [t]) for t in txs])))
+        for tx, block, pair, pools, gap_seen in rows:
+            t = info.get(tx) or {}
+            sender, to = (t.get("from") or "").lower(), (t.get("to") or "").lower()
+            self.db.execute("INSERT OR IGNORE INTO arbs VALUES (?,?,?,?,?,?,?,?)",
+                            (tx, block, pair[0], pair[1], json.dumps(pools), sender, to, int(gap_seen)))
+            found.setdefault(pair, {"tx": tx, "from": sender, "to": to})
+            self.counters["arbs"] += 1
+        return found
+
+    def _close(self, pair: Tuple[str, str], bn: int, arb: Optional[dict], outcome: Optional[str] = None) -> None:
+        g = self.open_gaps.pop(pair)
+        outcome = outcome or ("arb" if arb else "drift")
+        self.db.execute(
+            "INSERT INTO gaps (token_a, token_b, buy_pool, sell_pool, open_block, close_block, blocks_open, open_profit_usd,"
+            " max_profit_usd, outcome, closer_tx, closer_from, closer_to, approx, opened_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (pair[0], pair[1], g["buy_pool"], g["sell_pool"], g["open_block"], bn, bn - g["open_block"], g["open_profit"],
+             g["max_profit"], outcome, (arb or {}).get("tx"), (arb or {}).get("from"), (arb or {}).get("to"), g["approx"], g["opened_at"]))
+        self.counters["gaps_" + outcome] += 1
+
+    # -- loop ------------------------------------------------------------------------------------
+    def write_status(self, head: int) -> None:
+        sym = lambda t: self.tokens.get(t, {}).get("symbol") or t[:8]
+        status = {"generated_at": now_iso(), "started_at": self.started_at, "rpc": self.rpc.url.split("/")[2],
+                  "last_block": self.last_block, "head": head, "lag_blocks": head - self.last_block,
+                  "pools": len(self.pools), "pairs_multi_pool": sum(1 for v in self.pair_pools.values() if len(v) > 1),
+                  "counters": dict(self.counters), "weth_usd": self.usd(WETH),
+                  "open_gaps": [{"pair": f"{sym(a)}/{sym(b)}", "blocks_open": self.last_block - g["open_block"],
+                                 "max_profit_usd": round(g["max_profit"], 2)} for (a, b), g in self.open_gaps.items()]}
+        tmp = STATUS_PATH.with_suffix(".tmp")
+        tmp.write_text(json.dumps(status, indent=2), encoding="utf-8")
+        tmp.replace(STATUS_PATH)
+
+    def run(self, start: Optional[int] = None, poll_s: float = POLL_S, max_blocks: Optional[int] = None) -> None:
+        head = self.rpc.block_number()
+        nxt = start if start is not None else (self.last_block + 1 if self.last_block and head - self.last_block < MAX_LAG else head)
+        stop_at = nxt + max_blocks if max_blocks else None
+        logger.info("radar from block %d (head %d), rpc %s", nxt, head, self.rpc.url.split("/")[2])
+        last_status = 0.0
+        while self.running and (stop_at is None or nxt < stop_at):
+            try:
+                head = self.rpc.block_number()
+                if nxt > head:
+                    time.sleep(poll_s)
+                    continue
+                if head - nxt > MAX_LAG and stop_at is None:
+                    # A slow or rate-limited RPC: better a hole in the data than hours of lag. Gaps that were
+                    # open cannot be timed across the hole, so they are dropped, not recorded.
+                    logger.warning("lag %d blocks: skipping to head, dropping %d open gaps", head - nxt, len(self.open_gaps))
+                    self.counters["blocks_skipped"] += head - MAX_RANGE + 1 - nxt
+                    self.open_gaps.clear()
+                    nxt = head - MAX_RANGE + 1
+                to = min(head, nxt + MAX_RANGE - 1, stop_at - 1 if stop_at else head)
+                self.process(self.rpc.logs(nxt, to))
+                self.last_block = max(self.last_block, to)
+                nxt = to + 1
+            except Exception as exc:  # keep watching through RPC hiccups
+                logger.warning("loop error: %s", str(exc)[:200])
+                time.sleep(5)
+            if time.time() - last_status > 30:
+                self.write_status(head)
+                logger.info("block %d lag %d | pools %d | %s", self.last_block, head - self.last_block, len(self.pools),
+                            dict(self.counters))
+                last_status = time.time()
+        self.write_status(head)
+        self.db.commit()
+
+
+def _decode_symbol(out: Optional[str]) -> Optional[str]:
+    if not out or out == "0x":
+        return None
+    raw = bytes.fromhex(out[2:])
+    try:
+        return decode(["string"], raw)[0][:32]
+    except Exception:
+        return raw[:32].rstrip(b"\0").decode("utf-8", "replace") or None
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description="Read-only inefficiency radar for Base DEX pools")
+    ap.add_argument("--start", type=int, help="first block (default: resume, else chain head)")
+    ap.add_argument("--blocks", type=int, help="stop after this many blocks")
+    args = ap.parse_args()
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
+    radar = Radar(Rpc())
+    signal.signal(signal.SIGINT, lambda *_: setattr(radar, "running", False))
+    radar.run(start=args.start, max_blocks=args.blocks)
+
+
+if __name__ == "__main__":
+    main()

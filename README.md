@@ -136,6 +136,21 @@ Read the leaderboard after a day. If the same few addresses win every spread wit
 ARB_MODE=detect python main.py
 ```
 
+## Inefficiency radar (`radar/`)
+
+A read-only scanner of the whole Base DEX market, not just the tokens in `.env`. It reads the price events of every pool (Uniswap V2/V3/V4, Aerodrome, Slipstream, Pancake V3) block by block, finds token pairs whose pools disagree by more than the fees, and records how long each gap stays open, whether an arbitrage transaction or ordinary trading closed it, which contracts take arbitrage on which pairs, and how pools created while it runs behave. Gaps that stay open for many blocks point at pairs nobody competes on (or at tokens that cannot really be traded: check transfer taxes).
+
+It needs no key and no `.env`. By default it rotates between three public endpoints (`base.drpc.org`, `1rpc.io/base`, `mainnet.base.org`), moving to the next one whenever one rate-limits. Public endpoints still leave holes in the data when the scanner falls more than 2 minutes behind (it then skips to the chain head). For full coverage set `RADAR_RPC_URL` to your own http(s) endpoint (several can be given, comma-separated) and raise `RADAR_BATCH_SIZE` (3 by default, the drpc free-plan limit).
+
+On an always-on Linux box it runs as a systemd user unit, no sudo needed (see `deploy/radar.service`): create the environment with `uv venv -p 3.12 .venv-radar && uv pip install -p .venv-radar/bin/python requests eth-abi eth-utils "eth-hash[pycryptodome]"`, then `systemctl --user enable --now radar`. Settings go in `radar.env` next to the code (not in git).
+
+```bash
+python -m radar.scan             # Ctrl+C to stop; resumes from the last block (if under 2 min old)
+python -m radar.report           # summary from logs/radar.sqlite
+```
+
+Settings (env): `RADAR_MIN_PROFIT_USD` (1), `RADAR_MIN_DEPTH_USD` (2000), `RADAR_EXPIRE_S` (1800), `RADAR_COOLDOWN_S` (3600), `RADAR_MAX_LAG_S` (120), `RADAR_MAX_RANGE` (50 blocks), `RADAR_POLL_S` (5), `RADAR_BLOCK_S` (0.2: Base makes a block every 0.2 s). Profits are before gas; for concentrated-liquidity pools they assume the trade stays in the current tick range, so large gaps are overestimated.
+
 ---
 
 ## Withdrawing Profits
