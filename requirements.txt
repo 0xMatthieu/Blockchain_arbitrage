@@ -4,3 +4,4 @@ eth-abi
 py-solc-x
 pytest
 streamlit
+xxhash
