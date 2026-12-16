@@ -514,7 +514,7 @@ class Radar:
     # -- loop ------------------------------------------------------------------------------------
     def write_status(self, head: int) -> None:
         sym = lambda t: self.tokens.get(t, {}).get("symbol") or t[:8]
-        status = {"generated_at": now_iso(), "started_at": self.started_at, "rpc": self.rpc.url.split("/")[2], "logs_rpc": self.logs_rpc.url.split("/")[2],
+        status = {"generated_at": now_iso(), "started_at": self.started_at, "rpc": self.rpc.host, "logs_rpc": self.logs_rpc.host,
                   "last_block": self.last_block, "head": head, "lag_blocks": head - self.last_block,
                   "pools": len(self.pools), "pairs_multi_pool": sum(1 for v in self.pair_pools.values() if len(v) > 1),
                   "counters": dict(self.counters), "weth_usd": self.usd(WETH),
@@ -528,7 +528,7 @@ class Radar:
         head = self.logs_rpc.block_number()
         nxt = start if start is not None else (self.last_block + 1 if self.last_block and head - self.last_block < MAX_LAG else head)
         stop_at = nxt + max_blocks if max_blocks else None
-        logger.info("radar from block %d (head %d), rpc %s", nxt, head, self.rpc.url.split("/")[2])
+        logger.info("radar from block %d (head %d), rpc %s", nxt, head, self.rpc.host)
         last_status = 0.0
         while self.running and (stop_at is None or nxt < stop_at):
             try:

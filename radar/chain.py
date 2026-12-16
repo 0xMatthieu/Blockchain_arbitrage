@@ -106,10 +106,15 @@ class Rpc:
     def url(self) -> str:
         return self.urls[self._current]
 
+    @property
+    def host(self) -> str:
+        """Endpoint host for logs and status, without credentials (user:password@ or API keys in the path)."""
+        return self.url.split("/")[2].split("@")[-1]
+
     def _rotate(self, reason: str) -> None:
         if len(self.urls) > 1:
             self._current = (self._current + 1) % len(self.urls)
-            logger.debug("%s: switching to %s", reason, self.url.split("/")[2])
+            logger.debug("%s: switching to %s", reason, self.host)
 
     def _post(self, payload: Any) -> Any:
         delay = 2.0
@@ -127,7 +132,7 @@ class Rpc:
                     self._rotate(f"http {r.status_code}")
                     continue
                 if r.status_code >= 400:  # refused (e.g. a free-plan restriction): try the next endpoint
-                    logger.warning("%s refused (%d): %s", self.url.split("/")[2], r.status_code, r.text[:160])
+                    logger.warning("%s refused (%d): %s", self.host, r.status_code, r.text[:160])
                     self._rotate("refused")
                     continue
                 return out
