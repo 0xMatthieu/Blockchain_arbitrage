@@ -87,8 +87,9 @@ def canon(token: str) -> str:
 
 
 class Radar:
-    def __init__(self, rpc: Rpc, db_path: Path = DB_PATH) -> None:
-        self.rpc = rpc
+    def __init__(self, rpc: Rpc, db_path: Path = DB_PATH, logs_rpc: Optional[Rpc] = None) -> None:
+        self.rpc = rpc                    # point lookups: pool metadata, tokens, transactions
+        self.logs_rpc = logs_rpc or rpc   # head and eth_getLogs: the bulk of the traffic
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(db_path)
         self.db.executescript(SCHEMA)
@@ -513,7 +514,7 @@ class Radar:
     # -- loop ------------------------------------------------------------------------------------
     def write_status(self, head: int) -> None:
         sym = lambda t: self.tokens.get(t, {}).get("symbol") or t[:8]
-        status = {"generated_at": now_iso(), "started_at": self.started_at, "rpc": self.rpc.url.split("/")[2],
+        status = {"generated_at": now_iso(), "started_at": self.started_at, "rpc": self.rpc.url.split("/")[2], "logs_rpc": self.logs_rpc.url.split("/")[2],
                   "last_block": self.last_block, "head": head, "lag_blocks": head - self.last_block,
                   "pools": len(self.pools), "pairs_multi_pool": sum(1 for v in self.pair_pools.values() if len(v) > 1),
                   "counters": dict(self.counters), "weth_usd": self.usd(WETH),
@@ -524,14 +525,14 @@ class Radar:
         tmp.replace(STATUS_PATH)
 
     def run(self, start: Optional[int] = None, poll_s: float = POLL_S, max_blocks: Optional[int] = None) -> None:
-        head = self.rpc.block_number()
+        head = self.logs_rpc.block_number()
         nxt = start if start is not None else (self.last_block + 1 if self.last_block and head - self.last_block < MAX_LAG else head)
         stop_at = nxt + max_blocks if max_blocks else None
         logger.info("radar from block %d (head %d), rpc %s", nxt, head, self.rpc.url.split("/")[2])
         last_status = 0.0
         while self.running and (stop_at is None or nxt < stop_at):
             try:
-                head = self.rpc.block_number()
+                head = self.logs_rpc.block_number()
                 if nxt > head:
                     time.sleep(poll_s)
                     continue
@@ -543,7 +544,7 @@ class Radar:
                     self.open_gaps.clear()
                     nxt = head - MAX_RANGE + 1
                 to = min(head, nxt + MAX_RANGE - 1, stop_at - 1 if stop_at else head)
-                self.process(self.rpc.logs(nxt, to))
+                self.process(self.logs_rpc.logs(nxt, to))
                 self.last_block = max(self.last_block, to)
                 nxt = to + 1
             except Exception as exc:  # keep watching through RPC hiccups
@@ -574,7 +575,10 @@ def main() -> None:
     ap.add_argument("--blocks", type=int, help="stop after this many blocks")
     args = ap.parse_args()
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    radar = Radar(Rpc())
+    # RADAR_LOGS_RPC_URL lets the log stream use endpoints with a wide eth_getLogs range (public ones by default)
+    # while RADAR_RPC_URL, e.g. a free Alchemy key limited to 10-block log queries, serves the point lookups.
+    logs_url = os.getenv("RADAR_LOGS_RPC_URL")
+    radar = Radar(Rpc(), logs_rpc=Rpc(logs_url) if logs_url else None)
     signal.signal(signal.SIGINT, lambda *_: setattr(radar, "running", False))
     radar.run(start=args.start, max_blocks=args.blocks)
 
