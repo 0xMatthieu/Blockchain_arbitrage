@@ -5,7 +5,7 @@
 # Output:   logs/radar.sqlite, logs/radar_status.json, logs/radar.out
 
 [Unit]
-Description=Base DEX inefficiency radar (read-only)
+Description=DEX inefficiency radar on Base (read-only)
 After=network-online.target
 Wants=network-online.target
 

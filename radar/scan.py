@@ -1,4 +1,4 @@
-"""Inefficiency radar for Base: read-only, never trades.
+"""Inefficiency radar for EVM DEX pools (Base by default, RADAR_CHAIN to pick another): read-only, never trades.
 
 Every block it reads the price events of all DEX pools (Uniswap V2/V3/V4, Aerodrome, Slipstream, Pancake V3),
 keeps a constant-product view of each pool, and for every token pair with two or more pools computes the
@@ -15,8 +15,9 @@ best two-pool arbitrage after fees. It records:
   created  new pools as factories create them, to see how young pools behave.
 
 Run:    python -m radar.scan            (Ctrl+C to stop; resumes from the last block it saw if under 2 min old)
-Report: python -m radar.report
-Data:   logs/radar.sqlite, logs/radar_status.json
+        RADAR_CHAIN=robinhood python -m radar.scan     (chains: radar/chains.py)
+Report: python -m radar.report [--chain robinhood];  python -m radar.compare  (all chains side by side)
+Data:   logs/radar.sqlite, logs/radar_status.json for Base; logs/radar_<chain>.sqlite, logs/radar_<chain>_status.json
 """
 
 from __future__ import annotations
@@ -38,25 +39,26 @@ from eth_utils import keccak
 
 from radar import amm
 from radar.chain import (
-    CREATE_TOPICS, INIT_V4, LIQUIDITY_TOPICS, MODIFY_V4, NATIVE, POOL_CREATED_V3, PRICE_TOPICS, PUBLIC_CONTRACTS, SEL, STABLES,
-    USDC, V4_POOL_MANAGER,
-    V4_POSITION_MANAGER, WETH, Rpc,
+    CHAIN, CHAIN_NAME, CREATE_TOPICS, INIT_V4, LIQUIDITY_TOPICS, MODIFY_V4, NATIVE, POOL_CREATED_V3, PRICE_TOPICS,
+    PUBLIC_CONTRACTS, QUOTE, SEL, STABLES, USDC, V4_POOL_MANAGER, V4_POSITION_MANAGERS, WETH, Rpc,
 )
 
 logger = logging.getLogger("radar")
 
 LOGS_DIR = Path("logs")
-DB_PATH = LOGS_DIR / "radar.sqlite"
-STATUS_PATH = LOGS_DIR / "radar_status.json"
+_SUFFIX = "" if CHAIN_NAME == "base" else "_" + CHAIN_NAME  # Base keeps the original file names
+DB_PATH = LOGS_DIR / f"radar{_SUFFIX}.sqlite"
+STATUS_PATH = LOGS_DIR / f"radar{_SUFFIX}_status.json"
 
 MIN_PROFIT_USD = float(os.getenv("RADAR_MIN_PROFIT_USD", 1.0))     # gap threshold, after pool fees, before gas
 MIN_DEPTH_USD = float(os.getenv("RADAR_MIN_DEPTH_USD", 2000))      # ignore pools thinner than this (one side)
-BLOCK_S = float(os.getenv("RADAR_BLOCK_S", 0.2))                  # Base block time (0.2 s since 2026; was 2 s)
+BLOCK_S = float(os.getenv("RADAR_BLOCK_S", CHAIN["block_s"]))     # e.g. Base 0.2 s since 2026 (was 2 s)
 EXPIRE_BLOCKS = int(float(os.getenv("RADAR_EXPIRE_S", 1800)) / BLOCK_S)   # open 30 min: close as "expired", then cool down
 COOLDOWN_BLOCKS = int(float(os.getenv("RADAR_COOLDOWN_S", 3600)) / BLOCK_S)
 MAX_LAG = int(float(os.getenv("RADAR_MAX_LAG_S", 120)) / BLOCK_S)       # 2 min behind: skip to the chain head
-MAX_RANGE = int(os.getenv("RADAR_MAX_RANGE", 50))                 # blocks per eth_getLogs (10 s of chain)
+MAX_RANGE = int(os.getenv("RADAR_MAX_RANGE", CHAIN["max_range"]))  # blocks per eth_getLogs
 POLL_S = float(os.getenv("RADAR_POLL_S", 5))                      # wait between fetches once caught up
+HEAD_MARGIN = int(os.getenv("RADAR_HEAD_MARGIN", 2))              # stay behind the head: load-balanced nodes disagree
 V2_DEFAULT_FEE = 0.003                                             # Uniswap V2 forks; real fee varies by fork
 
 SCHEMA = """
@@ -82,7 +84,7 @@ def now_iso() -> str:
 
 
 def canon(token: str) -> str:
-    """Native ETH (Uniswap V4) and WETH are the same asset for arbitrage purposes."""
+    """The native coin (Uniswap V4's 0x0) and its wrapped token are the same asset for arbitrage purposes."""
     return WETH if token == NATIVE else token
 
 
@@ -136,15 +138,16 @@ class Radar:
         other = [(a, k) for a, k in new.items() if k != "v4"]
         calls, plan = [], []
         for addr, kind in other:
-            names = ["token0", "token1"] + (["fee", "slot0", "liquidity", "tickSpacing"] if kind in ("v3", "pcs3") else ["getReserves"])
+            names = ["token0", "token1"] + (["fee", "slot0", "globalState", "liquidity", "tickSpacing"] if kind in ("v3", "pcs3") else ["getReserves"])
             if kind == "sol":
                 names += ["stable", "factory"]
             for n in names:
                 calls.append(self.rpc.eth_call(addr, "0x" + SEL[n]))
                 plan.append((addr, n))
         for pid in v4:
-            calls.append(self.rpc.eth_call(V4_POSITION_MANAGER, "0x" + SEL["poolKeys"] + pid[2:52] + "0" * 14))
-            plan.append((pid, "poolKeys"))
+            for i, call in enumerate(_pool_key_calls(self.rpc, pid)):
+                calls.append(call)
+                plan.append((pid, f"poolKeys{i}"))
         res: Dict[str, dict] = defaultdict(dict)
         for (addr, n), out in zip(plan, self.rpc.batch(calls)):
             res[addr][n] = out if out and out != "0x" else None
@@ -158,8 +161,11 @@ class Radar:
                 p["token0"] = amm.word_address(amm.words(r["token0"])[0])
                 p["token1"] = amm.word_address(amm.words(r["token1"])[0])
                 if kind in ("v3", "pcs3"):
-                    p["fee"], p["fee_known"] = amm.words(r["fee"])[0] / 1e6, 1
-                    slot0 = amm.words(r["slot0"])
+                    # Algebra pools emit the Uniswap V3 Swap event but expose globalState() = (price, tick, fee, ...)
+                    # instead of slot0() and fee(); their fee is dynamic, so the one read here is a snapshot.
+                    algebra = not r.get("slot0") and r.get("globalState")
+                    slot0 = amm.words(r["globalState"] if algebra else r["slot0"])
+                    p["fee"], p["fee_known"] = (slot0[2] / 1e6, 0) if algebra else (amm.words(r["fee"])[0] / 1e6, 1)
                     liq = amm.words(r["liquidity"])[0]
                     self.cl[addr] = [slot0[0], liq, amm.signed(slot0[1])]
                     self.state[addr] = amm.v3_virtual_reserves(slot0[0], liq)
@@ -186,13 +192,16 @@ class Radar:
                     p["fee"], p["fee_known"] = bps / 10_000, 1
                     self._save_pool(p, block)
         for pid in v4:
-            out = res[pid].get("poolKeys")
             p = {"addr": pid, "kind": "v4", "ok": 0}
-            if out:
-                key = decode(["address", "address", "uint24", "int24", "address"], bytes.fromhex(out[2:]))
+            for i in range(len(V4_POSITION_MANAGERS)):
+                out = res[pid].get(f"poolKeys{i}")
+                if not out or len(out) < 2 + 64 * 5:
+                    continue
+                key = decode(["address", "address", "uint24", "int24", "address"], bytes.fromhex(out[2:2 + 64 * 5]))
                 if "0x" + keccak(encode(["address", "address", "uint24", "int24", "address"], list(key))).hex() == pid:
                     p.update(token0=key[0].lower(), token1=key[1].lower(), hooks=key[4].lower(), ok=1, spacing=key[3],
                              fee=None if key[2] & 0x800000 else key[2] / 1e6, fee_known=0 if key[2] & 0x800000 else 1)
+                    break
             if not p["ok"]:
                 self.counters["v4_unresolved"] += 1
             self._save_pool(p, block)
@@ -204,15 +213,20 @@ class Radar:
         self._need_spacing.clear()
         if not todo:
             return
-        calls = [self.rpc.eth_call(V4_POSITION_MANAGER, "0x" + SEL["poolKeys"] + a[2:52] + "0" * 14)
-                 if self.pools[a]["kind"] == "v4" else self.rpc.eth_call(a, "0x" + SEL["tickSpacing"]) for a in todo]
-        for addr, out in zip(todo, self.rpc.batch(calls)):
-            p = self.pools[addr]
+        plan = [(a, c) for a in todo for c in (_pool_key_calls(self.rpc, a) if self.pools[a]["kind"] == "v4"
+                                                else [self.rpc.eth_call(a, "0x" + SEL["tickSpacing"])])]
+        found: Dict[str, int] = {}
+        for (addr, _), out in zip(plan, self.rpc.batch([c for _, c in plan])):
             try:
                 w = amm.words(out)
-                p["spacing"] = amm.signed(w[3] if p["kind"] == "v4" else w[0])
+                spacing = amm.signed(w[3] if self.pools[addr]["kind"] == "v4" else w[0])
             except (ValueError, IndexError):
-                p["spacing"] = 0  # unknown for good: never bounded
+                continue
+            if spacing > 0:
+                found.setdefault(addr, spacing)  # V4: first PositionManager that knows the pool
+        for addr in todo:
+            p = self.pools[addr]
+            p["spacing"] = found.get(addr, 0)  # 0: unknown for good, never bounded
             if p["spacing"] and p["spacing"] > 0:
                 self.db.execute("UPDATE pools SET spacing=? WHERE addr=?", (p["spacing"], addr))
 
@@ -281,13 +295,13 @@ class Radar:
             return self._usd_cache[token]
         if token in STABLES:
             v = 1.0
-        elif token == WETH:
-            v = self._price_in(WETH, USDC)
+        elif token == QUOTE:
+            v = self._price_in(QUOTE, USDC)
         else:
             v = self._price_in(token, USDC)
             if v is None:
-                eth, weth_usd = self._price_in(token, WETH), self.usd(WETH)
-                v = eth * weth_usd if eth and weth_usd else None
+                q, quote_usd = self._price_in(token, QUOTE), self.usd(QUOTE)
+                v = q * quote_usd if q and quote_usd else None
         self._usd_cache[token] = v
         return v
 
@@ -514,10 +528,10 @@ class Radar:
     # -- loop ------------------------------------------------------------------------------------
     def write_status(self, head: int) -> None:
         sym = lambda t: self.tokens.get(t, {}).get("symbol") or t[:8]
-        status = {"generated_at": now_iso(), "started_at": self.started_at, "rpc": self.rpc.host, "logs_rpc": self.logs_rpc.host,
+        status = {"chain": CHAIN_NAME, "generated_at": now_iso(), "started_at": self.started_at, "rpc": self.rpc.host, "logs_rpc": self.logs_rpc.host,
                   "last_block": self.last_block, "head": head, "lag_blocks": head - self.last_block,
                   "pools": len(self.pools), "pairs_multi_pool": sum(1 for v in self.pair_pools.values() if len(v) > 1),
-                  "counters": dict(self.counters), "weth_usd": self.usd(WETH),
+                  "counters": dict(self.counters), "quote_usd": self.usd(QUOTE),
                   "open_gaps": [{"pair": f"{sym(a)}/{sym(b)}", "blocks_open": self.last_block - g["open_block"],
                                  "max_bounded_usd": round(g["max_bounded"], 2)} for (a, b), g in self.open_gaps.items()]}
         tmp = STATUS_PATH.with_suffix(".tmp")
@@ -528,11 +542,12 @@ class Radar:
         head = self.logs_rpc.block_number()
         nxt = start if start is not None else (self.last_block + 1 if self.last_block and head - self.last_block < MAX_LAG else head)
         stop_at = nxt + max_blocks if max_blocks else None
-        logger.info("radar from block %d (head %d), rpc %s", nxt, head, self.rpc.host)
+        self.db.execute("INSERT OR IGNORE INTO meta VALUES ('first_block', ?)", (str(nxt),))  # for radar.compare
+        logger.info("radar %s from block %d (head %d), rpc %s, logs %s", CHAIN_NAME, nxt, head, self.rpc.host, self.logs_rpc.host)
         last_status = 0.0
         while self.running and (stop_at is None or nxt < stop_at):
             try:
-                head = self.logs_rpc.block_number()
+                head = self.logs_rpc.block_number() - HEAD_MARGIN
                 if nxt > head:
                     time.sleep(poll_s)
                     continue
@@ -559,6 +574,11 @@ class Radar:
         self.db.commit()
 
 
+def _pool_key_calls(rpc: Rpc, pool_id: str) -> list:
+    """poolKeys(bytes25) on every known V4 PositionManager: a pool id resolves on the one that minted into it."""
+    return [rpc.eth_call(pm, "0x" + SEL["poolKeys"] + pool_id[2:52] + "0" * 14) for pm in V4_POSITION_MANAGERS]
+
+
 def _decode_symbol(out: Optional[str]) -> Optional[str]:
     if not out or out == "0x":
         return None
@@ -570,7 +590,7 @@ def _decode_symbol(out: Optional[str]) -> Optional[str]:
 
 
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Read-only inefficiency radar for Base DEX pools")
+    ap = argparse.ArgumentParser(description="Read-only inefficiency radar for EVM DEX pools (RADAR_CHAIN, default base)")
     ap.add_argument("--start", type=int, help="first block (default: resume, else chain head)")
     ap.add_argument("--blocks", type=int, help="stop after this many blocks")
     args = ap.parse_args()

@@ -6,7 +6,7 @@ Two profit figures per gap:
   model     upper estimate: same pools without that limit, can be far too high on thin or new pools.
 Both are before gas.
 
-Usage: python -m radar.report [--min-seconds 2] [--top 20]
+Usage: python -m radar.report [--chain base] [--min-seconds 2] [--top 20]
 """
 
 from __future__ import annotations
@@ -16,17 +16,26 @@ import os
 import sqlite3
 from pathlib import Path
 
-DB_PATH = Path("logs") / "radar.sqlite"
-BLOCK_S = float(os.getenv("RADAR_BLOCK_S", 0.2))  # Base block time, as in radar.scan
+from radar.chains import CHAINS
+
+BLOCK_S = 0.2  # set from the chain in main()
 PUBLIC_SENDERS = 30  # a contract called by this many distinct senders is probably a public router or wallet
+
+
+def db_path(chain: str) -> Path:
+    """Same naming as radar.scan: Base keeps the original file name."""
+    return Path("logs") / ("radar.sqlite" if chain == "base" else f"radar_{chain}.sqlite")
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--min-seconds", type=float, default=2.0, help="a gap open this long or longer counts as 'left open'")
     ap.add_argument("--top", type=int, default=20)
+    ap.add_argument("--chain", default=os.getenv("RADAR_CHAIN", "base"), choices=sorted(CHAINS))
     args = ap.parse_args()
-    db = sqlite3.connect(DB_PATH)
+    global BLOCK_S
+    BLOCK_S = float(os.getenv("RADAR_BLOCK_S", CHAINS[args.chain]["block_s"]))
+    db = sqlite3.connect(db_path(args.chain))
     q = lambda sql, *p: db.execute(sql, p).fetchall()
     sym = dict(q("SELECT addr, COALESCE(symbol, substr(addr,1,8)) FROM tokens"))
     s = lambda t: sym.get(t, t[:8])

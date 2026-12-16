@@ -1,0 +1,24 @@
+# The radar on another chain (radar/chains.py): one instance per chain, e.g. radar@robinhood. Base keeps radar.service.
+# Install:  cp deploy/radar@.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#           systemctl --user enable --now radar@robinhood radar@bsc ...
+# Settings: optional %h/Blockchain_arbitrage/radar-<chain>.env (RADAR_RPC_URL etc., not in git); public endpoints otherwise
+# Output:   logs/radar_<chain>.sqlite, logs/radar_<chain>_status.json, logs/radar_<chain>.out
+
+[Unit]
+Description=DEX inefficiency radar on %i (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Blockchain_arbitrage
+Environment=PYTHONUNBUFFERED=1 RADAR_CHAIN=%i
+EnvironmentFile=-%h/Blockchain_arbitrage/radar-%i.env
+# systemd 237 (Ubuntu 18.04) has no StandardOutput=append:, so redirect through sh.
+ExecStart=/bin/sh -c 'mkdir -p logs && exec .venv-radar/bin/python -m radar.scan >> logs/radar_%i.out 2>&1'
+Restart=always
+RestartSec=30
+MemoryMax=250M
+
+[Install]
+WantedBy=default.target

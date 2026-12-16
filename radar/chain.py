@@ -1,4 +1,6 @@
-"""Minimal JSON-RPC client and Base constants for the radar (read-only: no keys, no transactions)."""
+"""Minimal JSON-RPC client and chain constants for the radar (read-only: no keys, no transactions).
+
+The chain comes from RADAR_CHAIN (default base); its settings live in radar/chains.py."""
 
 from __future__ import annotations
 
@@ -12,10 +14,14 @@ from eth_utils import keccak
 
 logger = logging.getLogger(__name__)
 
-# Public endpoints that serve unfiltered eth_getLogs (checked Dec 2026). 1rpc caps a log query at 50 blocks,
-# hence RADAR_MAX_RANGE <= 50. base-rpc.publicnode.com refuses log queries without an address: not usable.
-DEFAULT_RPCS = ["https://base.drpc.org", "https://1rpc.io/base", "https://mainnet.base.org"]
-BATCH_SIZE = int(os.getenv("RADAR_BATCH_SIZE", 3))  # drpc free plan refuses JSON-RPC batches above 3 calls
+from radar import chains
+
+CHAIN_NAME = os.getenv("RADAR_CHAIN", "base")
+CHAIN = chains.get(CHAIN_NAME)
+# Public endpoints that serve unfiltered eth_getLogs (see radar/chains.py). On Base, 1rpc caps a log query at
+# 50 blocks and drpc's free plan refuses JSON-RPC batches above 3 calls.
+DEFAULT_RPCS = CHAIN["rpcs"]
+BATCH_SIZE = int(os.getenv("RADAR_BATCH_SIZE", CHAIN["batch"]))
 
 
 def topic(signature: str) -> str:
@@ -54,29 +60,23 @@ PUBLIC_CONTRACTS = {
     "0x5ff137d4b0fdcd49dca30c7cf57e578a026d2789": "ERC-4337 EntryPoint v0.6",
     "0x0000000071727de22e5e9d8baf0edac6f37da032": "ERC-4337 EntryPoint v0.7",
     "0x4337084d9e255ff0702461cf8895ce9e3b5ff108": "ERC-4337 EntryPoint v0.8",
-    "0x2626664c2603336e57b271c5c0b26f421741e481": "Uniswap SwapRouter02",
-    "0x6ff5693b99212da76ad316178a184ab56d299b43": "Uniswap Universal Router",
-    "0x3fc91a3afd70395cd496c647d5a6cc9d4b2b7fad": "Uniswap Universal Router (v1)",
-    "0xcf77a3ba9a5ca399b7c97c74d54e5b1beb874e43": "Aerodrome Router",
     "0x111111125421ca6dc452d289314280a0f8842a65": "1inch v6",
     "0x1111111254eeb25477b68fb85ed929f73a960582": "1inch v5",
     "0x6131b5fae19ea4f9d964eac0408e4408b66337b5": "KyberSwap",
     "0x19ceead7105607cd444f5ad10dd51356436095a1": "Odos v2",
     "0x6a000f20005980200259b80c5102003040001068": "ParaSwap v6",
     "0xdef1c0ded9bec7f1a1670819833240f027b25eff": "0x Exchange Proxy",
-}
+}  # same address on every chain they are deployed on (CREATE2); chain-specific routers come from radar/chains.py
 
-# --- Base addresses -----------------------------------------------------------------------------
-V4_POOL_MANAGER = "0x498581ff718922c3f8e6a244956af099b2652b2b"
-V4_POSITION_MANAGER = "0x7c5f5a4bbd8fd63184577525326123b519429bdc"  # poolKeys(bytes25) resolves most V4 pool ids
+# --- chain addresses ----------------------------------------------------------------------------
+V4_POOL_MANAGER = CHAIN["v4_pool_manager"]
+V4_POSITION_MANAGERS = CHAIN["v4_position_managers"]  # poolKeys(bytes25) resolves most V4 pool ids
 NATIVE = "0x0000000000000000000000000000000000000000"
-WETH = "0x4200000000000000000000000000000000000006"
-USDC = "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913"
-STABLES = {
-    USDC,
-    "0xd9aaec86b65d86f6a7b5b1b0c42ffa531710b6ca",  # USDbC
-    "0x50c5725949a6f0c72e6c4a641f24049a917db0cb",  # DAI
-}
+WETH = CHAIN["wnative"]   # wrapped native: V4's native currency (0x0) counts as this token
+QUOTE = CHAIN["quote"]    # volatile quote token used to price tokens with no USD pool
+USDC = CHAIN["usd"]       # reference USD stablecoin
+STABLES = set(CHAIN["stables"])
+PUBLIC_CONTRACTS.update(CHAIN["routers"])
 
 # --- call selectors -----------------------------------------------------------------------------
 SEL = {name: selector(sig) for name, sig in {
@@ -84,6 +84,7 @@ SEL = {name: selector(sig) for name, sig in {
     "getReserves": "getReserves()", "slot0": "slot0()", "liquidity": "liquidity()",
     "decimals": "decimals()", "symbol": "symbol()", "getFee": "getFee(address,bool)",
     "poolKeys": "poolKeys(bytes25)", "tickSpacing": "tickSpacing()",
+    "globalState": "globalState()",  # Algebra pools (Camelot, Kittenswap...): price, tick, fee instead of slot0/fee
 }.items()}
 
 

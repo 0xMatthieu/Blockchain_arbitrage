@@ -149,7 +149,19 @@ python -m radar.scan             # Ctrl+C to stop; resumes from the last block (
 python -m radar.report           # summary from logs/radar.sqlite
 ```
 
-Settings (env): `RADAR_MIN_PROFIT_USD` (1), `RADAR_MIN_DEPTH_USD` (2000), `RADAR_EXPIRE_S` (1800), `RADAR_COOLDOWN_S` (3600), `RADAR_MAX_LAG_S` (120), `RADAR_MAX_RANGE` (50 blocks), `RADAR_POLL_S` (5), `RADAR_BLOCK_S` (0.2: Base makes a block every 0.2 s). Profits are before gas; for concentrated-liquidity pools they assume the trade stays in the current tick range, so large gaps are overestimated.
+### Other chains
+
+The same scanner runs on other EVM chains: `RADAR_CHAIN=<name>` picks one of `radar/chains.py` (`base` by default, then `robinhood`, `bsc`, `arbitrum`, `hyperevm`, `monad`, `xlayer`, `unichain`, `ink`, `arc`). Each entry holds the chain's tested public endpoints, block time, wrapped native token, USD stablecoins and Uniswap V4 contracts; the addresses were found on-chain (the contracts that emit the events, and the tokens the busiest pools trade), not copied from docs. Algebra pools (Camelot, Kittenswap) are read through `globalState()`. Every chain writes its own `logs/radar_<chain>.sqlite`; Base keeps `logs/radar.sqlite`.
+
+```bash
+RADAR_CHAIN=robinhood python -m radar.scan
+python -m radar.report --chain robinhood
+python -m radar.compare          # all chains side by side: gaps left open, provable $/day, arbitrage bots
+```
+
+On the always-on box each chain is an instance of `deploy/radar@.service` (`systemctl --user enable --now radar@robinhood`), with optional settings in `radar-<chain>.env`.
+
+Settings (env): `RADAR_MIN_PROFIT_USD` (1), `RADAR_MIN_DEPTH_USD` (2000), `RADAR_EXPIRE_S` (1800), `RADAR_COOLDOWN_S` (3600), `RADAR_MAX_LAG_S` (120), `RADAR_MAX_RANGE` (per chain), `RADAR_POLL_S` (5), `RADAR_BLOCK_S` (per chain: Base makes a block every 0.2 s), `RADAR_HEAD_MARGIN` (2 blocks behind the head, as load-balanced endpoints disagree on it). Profits are before gas; for concentrated-liquidity pools they assume the trade stays in the current tick range, so large gaps are overestimated.
 
 ---
 
