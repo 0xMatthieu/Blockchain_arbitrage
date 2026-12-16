@@ -47,6 +47,40 @@ def test_v3_virtual_reserves_give_the_pool_price():
     assert math.isclose(x * y, (10**18) ** 2, rel_tol=1e-9)
 
 
+def test_bounded_equals_unbounded_without_caps():
+    pa, pb = (1e6, 2.1e6, 0.997), (1e6, 2e6, 0.9995)
+    free = amm.best_arb(pa, pb)
+    bounded = amm.best_arb_bounded(pa + (amm.INF, amm.INF), pb + (amm.INF, amm.INF))
+    assert math.isclose(free["profit0"], bounded["profit0"], rel_tol=1e-12)
+
+
+def test_bounded_is_lower_and_respects_caps():
+    pa, pb = (1e6, 2.1e6, 0.997), (1e6, 2e6, 0.9995)
+    free = amm.best_arb(pa, pb)
+    cap = free["input0"] / 10  # pool A may only absorb a tenth of the optimal input
+    bounded = amm.best_arb_bounded(pa + (cap, amm.INF), pb + (amm.INF, amm.INF))
+    assert 0 < bounded["profit0"] < free["profit0"]
+    assert bounded["input0"] <= cap / 0.997 + 1e-6
+
+
+def test_interval_caps_reach_the_bounds():
+    x, y = 1e6, 2.5e9                       # price 2500
+    p_lo, p_hi = 2400.0, 2600.0
+    cap_a, cap_b = amm.interval_caps(x, y, p_lo, p_hi)
+    liq = math.sqrt(x * y)
+    assert math.isclose((liq * liq / (x + cap_a)) / (x + cap_a), p_lo, rel_tol=1e-9)
+    assert math.isclose((y + cap_b) / (liq * liq / (y + cap_b)), p_hi, rel_tol=1e-9)
+
+
+def test_interval_prices_orientation():
+    lo, hi = amm.interval_prices(tick=105, spacing=10, flip=False)
+    assert math.isclose(lo, 1.0001 ** 100) and math.isclose(hi, 1.0001 ** 110)
+    lo_f, hi_f = amm.interval_prices(tick=105, spacing=10, flip=True)
+    assert math.isclose(lo_f, 1 / hi) and math.isclose(hi_f, 1 / lo)
+    lo_n, _ = amm.interval_prices(tick=-5, spacing=10, flip=False)   # floor, not truncation
+    assert math.isclose(lo_n, 1.0001 ** -10)
+
+
 def test_decoding_helpers():
     data = "0x" + format((1 << 256) - 5, "064x") + format(7, "064x")
     w = amm.words(data)

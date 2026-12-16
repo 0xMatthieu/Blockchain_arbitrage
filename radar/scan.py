@@ -4,7 +4,8 @@ Every block it reads the price events of all DEX pools (Uniswap V2/V3/V4, Aerodr
 keeps a constant-product view of each pool, and for every token pair with two or more pools computes the
 best two-pool arbitrage after fees. It records:
 
-  gaps     a pair whose best arbitrage exceeds RADAR_MIN_PROFIT_USD at the end of a block: when it opened,
+  gaps     a pair whose provable arbitrage (a lower bound: concentrated pools only within their current
+           tick interval, where the maths is exact) exceeds RADAR_MIN_PROFIT_USD at the end of a block: when it opened,
            how long it stayed open, its peak size, and whether an arbitrage transaction or ordinary trading
            closed it. Gaps that stay open for long are the interesting ones: nobody is competing there
            (or the token cannot really be traded: transfer tax, honeypot, model error).
@@ -37,7 +38,8 @@ from eth_utils import keccak
 
 from radar import amm
 from radar.chain import (
-    CREATE_TOPICS, INIT_V4, NATIVE, POOL_CREATED_V3, PRICE_TOPICS, SEL, STABLES, USDC, V4_POOL_MANAGER,
+    CREATE_TOPICS, INIT_V4, LIQUIDITY_TOPICS, MODIFY_V4, NATIVE, POOL_CREATED_V3, PRICE_TOPICS, PUBLIC_CONTRACTS, SEL, STABLES,
+    USDC, V4_POOL_MANAGER,
     V4_POSITION_MANAGER, WETH, Rpc,
 )
 
@@ -69,6 +71,10 @@ CREATE TABLE IF NOT EXISTS arbs (tx TEXT, block INTEGER, token_a TEXT, token_b T
     to_addr TEXT, gap_seen INTEGER, PRIMARY KEY (tx, token_a, token_b));
 CREATE TABLE IF NOT EXISTS created (pool TEXT PRIMARY KEY, kind TEXT, block INTEGER, token0 TEXT, token1 TEXT);
 """
+# Columns added after the first release: (table, column, type).
+MIGRATIONS = [("pools", "spacing", "INTEGER"), ("gaps", "open_bounded_usd", "REAL"), ("gaps", "max_bounded_usd", "REAL"),
+              ("arbs", "via", "TEXT")]
+CL_KINDS = ("v3", "pcs3", "v4")  # concentrated liquidity
 
 
 def now_iso() -> str:
@@ -86,13 +92,18 @@ class Radar:
         LOGS_DIR.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(db_path)
         self.db.executescript(SCHEMA)
+        for table, column, typ in MIGRATIONS:
+            if column not in {r[1] for r in self.db.execute(f"PRAGMA table_info({table})")}:
+                self.db.execute(f"ALTER TABLE {table} ADD COLUMN {column} {typ}")
         self.tokens: Dict[str, dict] = {r[0]: {"symbol": r[1], "decimals": r[2]} for r in self.db.execute("SELECT * FROM tokens")}
         self.pools: Dict[str, dict] = {}
         self.pair_pools: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
-        for r in self.db.execute("SELECT addr, kind, token0, token1, fee, fee_known, stable, hooks, ok, created_block FROM pools"):
+        for r in self.db.execute("SELECT addr, kind, token0, token1, fee, fee_known, stable, hooks, ok, created_block, spacing FROM pools"):
             self._index_pool({"addr": r[0], "kind": r[1], "token0": r[2], "token1": r[3], "fee": r[4], "fee_known": r[5],
-                              "stable": r[6], "hooks": r[7], "ok": r[8], "created_block": r[9]})
+                              "stable": r[6], "hooks": r[7], "ok": r[8], "created_block": r[9], "spacing": r[10]})
         self.state: Dict[str, Tuple[float, float]] = {}       # pool -> (reserve0, reserve1) raw, pool's own order
+        self.cl: Dict[str, List[int]] = {}                    # concentrated pool -> [sqrtPriceX96, liquidity, tick]
+        self._need_spacing: Set[str] = set()
         self.open_gaps: Dict[Tuple[str, str], dict] = {}
         self.cooldown: Dict[Tuple[str, str], int] = {}
         self.counters = defaultdict(int)
@@ -112,9 +123,10 @@ class Radar:
                 self.pair_pools[(a, b)].add(p["addr"])
 
     def _save_pool(self, p: dict, block: int) -> None:
-        self.db.execute("INSERT OR REPLACE INTO pools VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        self.db.execute("INSERT OR REPLACE INTO pools (addr, kind, token0, token1, fee, fee_known, stable, hooks, ok,"
+                        " first_seen_block, created_block, spacing) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                         (p["addr"], p["kind"], p.get("token0"), p.get("token1"), p.get("fee"), p.get("fee_known", 0),
-                         p.get("stable", 0), p.get("hooks"), p.get("ok", 0), block, p.get("created_block")))
+                         p.get("stable", 0), p.get("hooks"), p.get("ok", 0), block, p.get("created_block"), p.get("spacing")))
         self._index_pool(p)
 
     def register(self, new: Dict[str, str], block: int) -> None:
@@ -123,7 +135,7 @@ class Radar:
         other = [(a, k) for a, k in new.items() if k != "v4"]
         calls, plan = [], []
         for addr, kind in other:
-            names = ["token0", "token1"] + (["fee", "slot0", "liquidity"] if kind in ("v3", "pcs3") else ["getReserves"])
+            names = ["token0", "token1"] + (["fee", "slot0", "liquidity", "tickSpacing"] if kind in ("v3", "pcs3") else ["getReserves"])
             if kind == "sol":
                 names += ["stable", "factory"]
             for n in names:
@@ -146,9 +158,11 @@ class Radar:
                 p["token1"] = amm.word_address(amm.words(r["token1"])[0])
                 if kind in ("v3", "pcs3"):
                     p["fee"], p["fee_known"] = amm.words(r["fee"])[0] / 1e6, 1
-                    sqrt_p = amm.words(r["slot0"])[0]
+                    slot0 = amm.words(r["slot0"])
                     liq = amm.words(r["liquidity"])[0]
-                    self.state[addr] = amm.v3_virtual_reserves(sqrt_p, liq)
+                    self.cl[addr] = [slot0[0], liq, amm.signed(slot0[1])]
+                    self.state[addr] = amm.v3_virtual_reserves(slot0[0], liq)
+                    p["spacing"] = amm.signed(amm.words(r["tickSpacing"])[0]) if r.get("tickSpacing") else None
                 else:
                     w = amm.words(r["getReserves"])
                     self.state[addr] = (float(w[0]), float(w[1]))
@@ -176,12 +190,30 @@ class Radar:
             if out:
                 key = decode(["address", "address", "uint24", "int24", "address"], bytes.fromhex(out[2:]))
                 if "0x" + keccak(encode(["address", "address", "uint24", "int24", "address"], list(key))).hex() == pid:
-                    p.update(token0=key[0].lower(), token1=key[1].lower(), hooks=key[4].lower(), ok=1,
+                    p.update(token0=key[0].lower(), token1=key[1].lower(), hooks=key[4].lower(), ok=1, spacing=key[3],
                              fee=None if key[2] & 0x800000 else key[2] / 1e6, fee_known=0 if key[2] & 0x800000 else 1)
             if not p["ok"]:
                 self.counters["v4_unresolved"] += 1
             self._save_pool(p, block)
         self._register_tokens(block)
+
+    def _fill_spacing(self, block: int) -> None:
+        """Tick spacing of concentrated pools registered before it was stored."""
+        todo = sorted(a for a in self._need_spacing if a in self.pools)
+        self._need_spacing.clear()
+        if not todo:
+            return
+        calls = [self.rpc.eth_call(V4_POSITION_MANAGER, "0x" + SEL["poolKeys"] + a[2:52] + "0" * 14)
+                 if self.pools[a]["kind"] == "v4" else self.rpc.eth_call(a, "0x" + SEL["tickSpacing"]) for a in todo]
+        for addr, out in zip(todo, self.rpc.batch(calls)):
+            p = self.pools[addr]
+            try:
+                w = amm.words(out)
+                p["spacing"] = amm.signed(w[3] if p["kind"] == "v4" else w[0])
+            except (ValueError, IndexError):
+                p["spacing"] = 0  # unknown for good: never bounded
+            if p["spacing"] and p["spacing"] > 0:
+                self.db.execute("UPDATE pools SET spacing=? WHERE addr=?", (p["spacing"], addr))
 
     def _register_tokens(self, block: int) -> None:
         missing = {canon(t) for p in self.pools.values() if p.get("ok") for t in (p.get("token0"), p.get("token1")) if t} - set(self.tokens)
@@ -201,8 +233,13 @@ class Radar:
             self.db.execute("INSERT OR REPLACE INTO tokens VALUES (?,?,?)", (t, symbol, decimals))
 
     # -- prices ----------------------------------------------------------------------------------
-    def oriented(self, addr: str) -> Optional[Tuple[float, float, float]]:
-        """(reserve of pair token a, reserve of pair token b, 1 - fee) or None if unusable."""
+    def oriented(self, addr: str) -> Optional[Tuple[float, float, float, float, float]]:
+        """(reserve of pair token a, reserve of pair token b, 1 - fee, cap_a_in, cap_b_in) or None if unusable.
+
+        The caps are the most the pool can absorb while the maths stays exact: unlimited for constant-product
+        pools, the current tick-spacing interval for concentrated ones, zero when that is unknown or when a
+        Uniswap V4 hook can change the outcome.
+        """
         p = self.pools.get(addr)
         st = self.state.get(addr)
         if not p or not st or not p.get("pair") or p.get("stable") or p.get("fee") is None:
@@ -210,7 +247,15 @@ class Radar:
         x, y = st
         if p["flip"]:
             x, y = y, x
-        return x, y, 1.0 - p["fee"]
+        if p["kind"] not in CL_KINDS:
+            return x, y, 1.0 - p["fee"], amm.INF, amm.INF
+        c = self.cl.get(addr)
+        hooked = p["kind"] == "v4" and p.get("hooks") not in (None, NATIVE)
+        if hooked or not c or not p.get("spacing") or p["spacing"] <= 0:
+            return x, y, 1.0 - p["fee"], 0.0, 0.0
+        p_lo, p_hi = amm.interval_prices(c[2], p["spacing"], p["flip"])
+        cap_a, cap_b = amm.interval_caps(x, y, p_lo, p_hi)
+        return x, y, 1.0 - p["fee"], cap_a, cap_b
 
     def _price_in(self, token: str, quote: str) -> Optional[float]:
         """Human units of `quote` per 1 `token`, from the deepest pool of that pair."""
@@ -223,7 +268,7 @@ class Radar:
             o = self.oriented(addr)
             if not o:
                 continue
-            ra, rb, _ = o
+            ra, rb = o[0], o[1]
             r_tok, r_q = (ra, rb) if pair[0] == token else (rb, ra)
             if r_tok <= 0 or r_q <= best_depth:
                 continue
@@ -262,23 +307,26 @@ class Radar:
         if da is None or db is None:
             return None
         usable = [p for p in self.pair_pools.get(pair, ()) if self.oriented(p) and self.depth_usd(p) >= MIN_DEPTH_USD]
+        if self.usd(a):
+            to_usd = lambda amount, pool: amount / 10 ** da * self.usd(a)
+        elif self.usd(b):
+            to_usd = lambda amount, pool: amount * amm.mid_price(pool[0], pool[1]) / 10 ** db * self.usd(b)
+        else:
+            return None
         best = None
         for i in range(len(usable)):
             for j in range(i + 1, len(usable)):
                 pi, pj = self.oriented(usable[i]), self.oriented(usable[j])
-                arb = amm.best_arb(pi, pj)
-                if not arb:
+                upper = amm.best_arb(pi[:3], pj[:3])
+                if not upper:
                     continue
-                if self.usd(a):
-                    profit = arb["profit0"] / 10 ** da * self.usd(a)
-                elif self.usd(b):
-                    profit = arb["profit0"] * amm.mid_price(pi[0], pi[1]) / 10 ** db * self.usd(b)
-                else:
-                    continue
-                if not best or profit > best["profit_usd"]:
-                    pools = (usable[i], usable[j])
-                    best = {"profit_usd": profit, "buy_pool": pools[arb["buy"]], "sell_pool": pools[arb["sell"]],
-                            "approx": int(any(self.pools[p]["kind"] in ("v3", "pcs3", "v4") for p in pools))}
+                bounded = amm.best_arb_bounded(pi, pj)
+                pools = (usable[i], usable[j])
+                gap = {"profit_usd": to_usd(upper["profit0"], pi), "bounded_usd": to_usd(bounded["profit0"], pi) if bounded else 0.0,
+                       "buy_pool": pools[upper["buy"]], "sell_pool": pools[upper["sell"]],
+                       "approx": int(any(self.pools[p]["kind"] in CL_KINDS for p in pools))}
+                if not best or (gap["bounded_usd"], gap["profit_usd"]) > (best["bounded_usd"], best["profit_usd"]):
+                    best = gap
         return best
 
     # -- per block -------------------------------------------------------------------------------
@@ -294,7 +342,7 @@ class Radar:
                 if addr != V4_POOL_MANAGER:
                     continue
                 addr = lg["topics"][1]
-            if t0 == INIT_V4 and addr != V4_POOL_MANAGER:
+            if t0 in (INIT_V4, MODIFY_V4) and addr != V4_POOL_MANAGER:
                 continue
             by_block[int(lg["blockNumber"], 16)].append(lg)
             if kind and addr not in self.pools:
@@ -323,8 +371,10 @@ class Radar:
                     pool = lg["topics"][1]
                     fee, hooks = w[0], amm.word_address(w[2])
                     p = {"addr": pool, "kind": "v4", "token0": t0, "token1": t1, "hooks": hooks, "ok": 1, "created_block": bn,
-                         "fee": None if fee & 0x800000 else fee / 1e6, "fee_known": 0 if fee & 0x800000 else 1}
+                         "fee": None if fee & 0x800000 else fee / 1e6, "fee_known": 0 if fee & 0x800000 else 1,
+                         "spacing": amm.signed(w[1])}
                     self._save_pool(p, bn)
+                    self.cl[pool] = [w[3], 0, amm.signed(w[4])]
                     self.state[pool] = (0.0, 0.0)
                 else:
                     # Uniswap/Pancake V3: data = (tickSpacing, pool); V2, Solidly and Slipstream: pool first
@@ -341,6 +391,9 @@ class Radar:
         per_tx: Dict[str, List[Tuple[str, int]]] = defaultdict(list)   # tx -> [(pool, +1 if pool received token a)]
         for lg in logs:
             t0 = lg["topics"][0]
+            if t0 in LIQUIDITY_TOPICS:
+                self._liquidity(lg, touched)
+                continue
             kind = PRICE_TOPICS.get(t0)
             if not kind:
                 continue
@@ -360,6 +413,10 @@ class Radar:
                 new = amm.v3_virtual_reserves(w[2], w[3])
                 in0 = amm.signed(w[0], 128) < 0
                 p["fee"] = w[5] / 1e6
+            if kind in CL_KINDS:
+                self.cl[addr] = [w[2], w[3], amm.signed(w[4])]
+                if p.get("spacing") is None:
+                    self._need_spacing.add(addr)
             self.state[addr] = new
             self.counters["swaps"] += 1
             if p.get("pair"):
@@ -368,26 +425,54 @@ class Radar:
                     received_a = in0 != p["flip"]
                     per_tx[lg["transactionHash"]].append((addr, 1 if received_a else -1))
 
+        self._fill_spacing(bn)
         arbs = self._arbs(bn, per_tx)
         for pair in touched:
             if self.cooldown.get(pair, 0) > bn:
                 continue
             gap = self.pair_gap(pair)
             opened = self.open_gaps.get(pair)
-            above = gap is not None and gap["profit_usd"] >= MIN_PROFIT_USD
+            # A gap counts only if its provable lower bound clears the threshold.
+            above = gap is not None and gap["bounded_usd"] >= MIN_PROFIT_USD
             if above and not opened:
                 self.open_gaps[pair] = {"open_block": bn, "open_profit": gap["profit_usd"], "max_profit": gap["profit_usd"],
+                                        "open_bounded": gap["bounded_usd"], "max_bounded": gap["bounded_usd"],
                                         "buy_pool": gap["buy_pool"], "sell_pool": gap["sell_pool"], "approx": gap["approx"],
                                         "opened_at": now_iso()}
                 self.counters["gaps_opened"] += 1
             elif above and opened:
                 opened["max_profit"] = max(opened["max_profit"], gap["profit_usd"])
+                opened["max_bounded"] = max(opened["max_bounded"], gap["bounded_usd"])
             elif opened and not above:
                 self._close(pair, bn, arbs.get(pair))
         for pair, g in list(self.open_gaps.items()):
             if bn - g["open_block"] >= EXPIRE_BLOCKS:
                 self._close(pair, bn, None, outcome="expired")
                 self.cooldown[pair] = bn + COOLDOWN_BLOCKS
+
+    def _liquidity(self, lg: dict, touched: Set[Tuple[str, str]]) -> None:
+        """Keep the active liquidity of concentrated pools current between swaps."""
+        kind = LIQUIDITY_TOPICS[lg["topics"][0]]
+        w = amm.words(lg["data"])
+        try:
+            if kind == "v4":
+                addr = lg["topics"][1]
+                lower, upper, delta = amm.signed(w[0]), amm.signed(w[1]), amm.signed(w[2])
+            else:
+                addr = lg["address"].lower()
+                lower, upper = amm.signed(int(lg["topics"][2], 16)), amm.signed(int(lg["topics"][3], 16))
+                delta = w[1] if kind == "mint" else -w[0]
+        except (IndexError, ValueError):
+            return
+        c, p = self.cl.get(addr), self.pools.get(addr)
+        if not c or not p or not delta:
+            return
+        if lower <= c[2] < upper:
+            c[1] = max(c[1] + delta, 0)
+            self.state[addr] = amm.v3_virtual_reserves(c[0], c[1])
+            if p.get("pair"):
+                touched.add(p["pair"])
+            self.counters["liquidity_updates"] += 1
 
     def _arbs(self, bn: int, per_tx: Dict[str, List[Tuple[str, int]]]) -> Dict[Tuple[str, str], dict]:
         found: Dict[Tuple[str, str], dict] = {}
@@ -406,8 +491,9 @@ class Radar:
         for tx, block, pair, pools, gap_seen in rows:
             t = info.get(tx) or {}
             sender, to = (t.get("from") or "").lower(), (t.get("to") or "").lower()
-            self.db.execute("INSERT OR IGNORE INTO arbs VALUES (?,?,?,?,?,?,?,?)",
-                            (tx, block, pair[0], pair[1], json.dumps(pools), sender, to, int(gap_seen)))
+            self.db.execute("INSERT OR IGNORE INTO arbs (tx, block, token_a, token_b, pools, sender, to_addr, gap_seen, via)"
+                            " VALUES (?,?,?,?,?,?,?,?,?)", (tx, block, pair[0], pair[1], json.dumps(pools), sender, to,
+                                                            int(gap_seen), PUBLIC_CONTRACTS.get(to, "own contract")))
             found.setdefault(pair, {"tx": tx, "from": sender, "to": to})
             self.counters["arbs"] += 1
         return found
@@ -417,9 +503,11 @@ class Radar:
         outcome = outcome or ("arb" if arb else "drift")
         self.db.execute(
             "INSERT INTO gaps (token_a, token_b, buy_pool, sell_pool, open_block, close_block, blocks_open, open_profit_usd,"
-            " max_profit_usd, outcome, closer_tx, closer_from, closer_to, approx, opened_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " max_profit_usd, outcome, closer_tx, closer_from, closer_to, approx, opened_at, open_bounded_usd, max_bounded_usd)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (pair[0], pair[1], g["buy_pool"], g["sell_pool"], g["open_block"], bn, bn - g["open_block"], g["open_profit"],
-             g["max_profit"], outcome, (arb or {}).get("tx"), (arb or {}).get("from"), (arb or {}).get("to"), g["approx"], g["opened_at"]))
+             g["max_profit"], outcome, (arb or {}).get("tx"), (arb or {}).get("from"), (arb or {}).get("to"), g["approx"],
+             g["opened_at"], g["open_bounded"], g["max_bounded"]))
         self.counters["gaps_" + outcome] += 1
 
     # -- loop ------------------------------------------------------------------------------------
@@ -430,7 +518,7 @@ class Radar:
                   "pools": len(self.pools), "pairs_multi_pool": sum(1 for v in self.pair_pools.values() if len(v) > 1),
                   "counters": dict(self.counters), "weth_usd": self.usd(WETH),
                   "open_gaps": [{"pair": f"{sym(a)}/{sym(b)}", "blocks_open": self.last_block - g["open_block"],
-                                 "max_profit_usd": round(g["max_profit"], 2)} for (a, b), g in self.open_gaps.items()]}
+                                 "max_bounded_usd": round(g["max_bounded"], 2)} for (a, b), g in self.open_gaps.items()]}
         tmp = STATUS_PATH.with_suffix(".tmp")
         tmp.write_text(json.dumps(status, indent=2), encoding="utf-8")
         tmp.replace(STATUS_PATH)

@@ -69,6 +69,69 @@ def best_arb(pool_a: Tuple[float, float, float], pool_b: Tuple[float, float, flo
     return {"buy": 1, "sell": 0, "input0": a2, "profit0": p2}
 
 
+INF = float("inf")
+
+
+def interval_prices(tick: int, spacing: int, flip: bool) -> Tuple[float, float]:
+    """Raw price bounds (token b per token a, pair orientation) of the tick-spacing interval holding `tick`.
+
+    Liquidity in a concentrated pool can only change at initialised ticks, which are multiples of the tick
+    spacing, so inside this interval the pool is exactly constant product on its virtual reserves.
+    """
+    lo = (tick // spacing) * spacing
+    hi = lo + spacing
+    if flip:  # pair orientation is the pool's inverse
+        return 1.0001 ** -hi, 1.0001 ** -lo
+    return 1.0001 ** lo, 1.0001 ** hi
+
+
+def interval_caps(x: float, y: float, p_lo: float, p_hi: float) -> Tuple[float, float]:
+    """Largest net amounts of token a and of token b the pool absorbs before its price leaves [p_lo, p_hi].
+
+    Selling a lowers the price y/x toward p_lo; selling b raises it toward p_hi. With L = sqrt(x y):
+    x at p_lo is L / sqrt(p_lo), y at p_hi is L * sqrt(p_hi).
+    """
+    if x <= 0 or y <= 0:
+        return 0.0, 0.0
+    liq = math.sqrt(x * y)
+    cap_a = liq / math.sqrt(p_lo) - x if p_lo > 0 else INF
+    cap_b = liq * math.sqrt(p_hi) - y
+    return max(cap_a, 0.0), max(cap_b, 0.0)
+
+
+def best_route_bounded(x_a: float, y_a: float, g_a: float, cap_a_into_a: float,
+                       x_b: float, y_b: float, g_b: float, cap_b_into_b: float) -> Tuple[float, float]:
+    """Like best_route, but the trade may not push either pool past its cap (net of fee): a lower bound
+    that is exact maths when the caps come from interval_caps."""
+    a_star, _ = best_route(x_a, y_a, g_a, x_b, y_b, g_b)
+    if a_star <= 0:
+        return 0.0, 0.0
+    limit = cap_a_into_a / g_a if g_a > 0 else 0.0
+    c = cap_b_into_b / g_b if g_b > 0 else 0.0   # gross token b pool B can take = token b pool A may give out
+    if c < y_a:
+        limit = min(limit, c * x_a / (g_a * (y_a - c)))
+    a = min(a_star, limit)
+    if a <= 0:
+        return 0.0, 0.0
+    b = y_a * a * g_a / (x_a + a * g_a)
+    profit = x_b * b * g_b / (y_b + b * g_b) - a
+    return (a, profit) if profit > 0 else (0.0, 0.0)
+
+
+def best_arb_bounded(pool_a: Tuple[float, float, float, float, float],
+                     pool_b: Tuple[float, float, float, float, float]) -> Optional[dict]:
+    """Pools as (x, y, g, cap_a_in, cap_b_in). Profit in token a raw units, lower bound."""
+    xa, ya, ga, ca_a, cb_a = pool_a
+    xb, yb, gb, ca_b, cb_b = pool_b
+    a1, p1 = best_route_bounded(xa, ya, ga, ca_a, xb, yb, gb, cb_b)
+    a2, p2 = best_route_bounded(xb, yb, gb, ca_b, xa, ya, ga, cb_a)
+    if p1 <= 0 and p2 <= 0:
+        return None
+    if p1 >= p2:
+        return {"buy": 0, "sell": 1, "input0": a1, "profit0": p1}
+    return {"buy": 1, "sell": 0, "input0": a2, "profit0": p2}
+
+
 def mid_price(x: float, y: float) -> float:
     """token1 per token0, raw units."""
     return y / x if x > 0 else 0.0
