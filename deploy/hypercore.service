@@ -1,0 +1,24 @@
+# HyperCore vs HyperEVM spread watcher (python -m radar.hypercore). Needs radar@hyperevm running for its pool list.
+# Install:  cp deploy/hypercore.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#           systemctl --user enable --now hypercore
+# Settings: optional %h/Blockchain_arbitrage/hypercore.env (HC_TAKER_FEE, HC_POLL_S, ...; not in git)
+# Output:   logs/hypercore.sqlite, logs/hypercore_status.json, logs/hypercore.out; report: python -m radar.hypercore --report
+
+[Unit]
+Description=HyperCore vs HyperEVM spread watcher (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Blockchain_arbitrage
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-%h/Blockchain_arbitrage/hypercore.env
+# systemd 237 (Ubuntu 18.04) has no StandardOutput=append:, so redirect through sh.
+ExecStart=/bin/sh -c 'mkdir -p logs && exec .venv-radar/bin/python -m radar.hypercore >> logs/hypercore.out 2>&1'
+Restart=always
+RestartSec=30
+MemoryMax=200M
+
+[Install]
+WantedBy=default.target

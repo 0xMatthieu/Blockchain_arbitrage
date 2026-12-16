@@ -161,6 +161,10 @@ python -m radar.compare          # all chains side by side: gaps left open, prov
 
 On the always-on box each chain is an instance of `deploy/radar@.service` (`systemctl --user enable --now radar@robinhood`), with optional settings in `radar-<chain>.env`.
 
+### HyperCore vs HyperEVM spreads (`radar/hypercore.py`)
+
+Hyperliquid's spot order book (HyperCore) and the AMM pools on HyperEVM trade the same tokens (HYPE as WHYPE, UBTC, UETH, ...). The watcher polls the Core books and those pools every few seconds and simulates buy-on-one, sell-on-the-other round trips at $500, $2k and $10k after the Core taker fee (0.07%) and the pool fee, assuming inventory on both sides. It takes its pool list from `logs/radar_hyperevm.sqlite`, so `radar@hyperevm` must run too. `python -m radar.hypercore --report` shows, per token, the mean price distance, how often the $2k round trip was profitable, and how long such stretches lasted. Deploy with `deploy/hypercore.service`.
+
 Settings (env): `RADAR_MIN_PROFIT_USD` (1), `RADAR_MIN_DEPTH_USD` (2000), `RADAR_EXPIRE_S` (1800), `RADAR_COOLDOWN_S` (3600), `RADAR_MAX_LAG_S` (120), `RADAR_MAX_RANGE` (per chain), `RADAR_POLL_S` (5), `RADAR_BLOCK_S` (per chain: Base makes a block every 0.2 s), `RADAR_HEAD_MARGIN` (2 blocks behind the head, as load-balanced endpoints disagree on it). Profits are before gas; for concentrated-liquidity pools they assume the trade stays in the current tick range, so large gaps are overestimated.
 
 ---
