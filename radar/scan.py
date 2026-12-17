@@ -32,7 +32,7 @@ import time
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from eth_abi import decode, encode
 from eth_utils import keccak
@@ -112,6 +112,7 @@ class Radar:
         self.counters = defaultdict(int)
         self.last_block = int((self.db.execute("SELECT v FROM meta WHERE k='last_block'").fetchone() or ["0"])[0])
         self.started_at = now_iso()
+        self._recheck_stable()
         self._usd_cache: Dict[str, Optional[float]] = {}
         self.running = True
 
@@ -140,7 +141,7 @@ class Radar:
         for addr, kind in other:
             names = ["token0", "token1"] + (["fee", "slot0", "globalState", "liquidity", "tickSpacing"] if kind in ("v3", "pcs3") else ["getReserves"])
             if kind == "sol":
-                names += ["stable", "factory"]
+                names += ["stable", "factory", "symbol"]
             for n in names:
                 calls.append(self.rpc.eth_call(addr, "0x" + SEL[n]))
                 plan.append((addr, n))
@@ -175,7 +176,8 @@ class Radar:
                     self.state[addr] = (float(w[0]), float(w[1]))
                     p["fee"], p["fee_known"] = V2_DEFAULT_FEE, 0
                 if kind == "sol":
-                    p["stable"] = amm.words(r["stable"])[0] if r.get("stable") else 0
+                    # Some Solidly forks (e.g. "StableV2 AMM" pools on Base) have no stable(): their symbol says it.
+                    p["stable"] = amm.words(r["stable"])[0] if r.get("stable") else _symbol_stable(r.get("symbol"))
                     if r.get("factory"):
                         factory = amm.word_address(amm.words(r["factory"])[0])
                         data = "0x" + SEL["getFee"] + encode(["address", "bool"], [addr, bool(p["stable"])]).hex()
@@ -206,6 +208,37 @@ class Radar:
                 self.counters["v4_unresolved"] += 1
             self._save_pool(p, block)
         self._register_tokens(block)
+
+    def _recheck_stable(self) -> None:
+        """At start: Solidly pools saved as volatile because stable() reverted may be stable-curve pools."""
+        rows = [p for p in self.pools.values() if p["kind"] == "sol" and p.get("ok") and not p.get("stable")]
+        for _ in range(3):  # public endpoints drop part of a big batch: retry the unanswered
+            if not rows:
+                break
+            outs = self.rpc.batch([self.rpc.eth_call(p["addr"], "0x" + SEL["symbol"]) for p in rows])
+            missed = []
+            for p, out in zip(rows, outs):
+                if out is None:
+                    missed.append(p)
+                elif _symbol_stable(out):
+                    p["stable"] = 1
+                    self.db.execute("UPDATE pools SET stable=1 WHERE addr=?", (p["addr"],))
+                    self.counters["stable_rechecked"] += 1
+            rows = missed
+        self.counters["stable_unchecked"] = len(rows)
+        self.db.commit()
+
+    def _refresh_fees(self, addrs: Sequence[str]) -> None:
+        """Re-read the fee of concentrated pools: many (Algebra, some V3 forks) change it swap by swap."""
+        cl = [a for a in addrs if self.pools[a]["kind"] in ("v3", "pcs3")]
+        calls = [self.rpc.eth_call(a, "0x" + SEL["globalState" if self.pools[a].get("fee_known") == 0 else "fee"]) for a in cl]
+        for a, out in zip(cl, self.rpc.batch(calls) if calls else []):
+            if out and out != "0x":
+                w = amm.words(out)
+                fee = (w[2] if self.pools[a].get("fee_known") == 0 else w[0]) / 1e6
+                if fee != self.pools[a]["fee"]:
+                    self.pools[a]["fee"] = fee
+                    self.counters["fees_changed"] += 1
 
     def _fill_spacing(self, block: int) -> None:
         """Tick spacing of concentrated pools registered before it was stored."""
@@ -450,6 +483,12 @@ class Radar:
             # A gap counts only if its provable lower bound clears the threshold.
             above = gap is not None and gap["bounded_usd"] >= MIN_PROFIT_USD
             if above and not opened:
+                # The fee stored at discovery may be stale: check the gap again with the pools' current fees.
+                self._refresh_fees((gap["buy_pool"], gap["sell_pool"]))
+                gap = self.pair_gap(pair)
+                if gap is None or gap["bounded_usd"] < MIN_PROFIT_USD:
+                    self.counters["gaps_fee_rejected"] += 1
+                    continue
                 self.open_gaps[pair] = {"open_block": bn, "open_profit": gap["profit_usd"], "max_profit": gap["profit_usd"],
                                         "open_bounded": gap["bounded_usd"], "max_bounded": gap["bounded_usd"],
                                         "buy_pool": gap["buy_pool"], "sell_pool": gap["sell_pool"], "approx": gap["approx"],
@@ -577,6 +616,11 @@ class Radar:
 def _pool_key_calls(rpc: Rpc, pool_id: str) -> list:
     """poolKeys(bytes25) on every known V4 PositionManager: a pool id resolves on the one that minted into it."""
     return [rpc.eth_call(pm, "0x" + SEL["poolKeys"] + pool_id[2:52] + "0" * 14) for pm in V4_POSITION_MANAGERS]
+
+
+def _symbol_stable(out: Optional[str]) -> int:
+    """Velodrome/Aerodrome-style LP symbols: sAMM-A/B (stable curve) vs vAMM-A/B (x*y)."""
+    return int((_decode_symbol(out) or "").startswith("sAMM"))
 
 
 def _decode_symbol(out: Optional[str]) -> Optional[str]:
