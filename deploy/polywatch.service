@@ -1,0 +1,26 @@
+# Prediction-market gap watcher (python -m polywatch.watch) for a one-week measurement, as a systemd user unit.
+# Install:  cp deploy/polywatch.service ~/.config/systemd/user/ && systemctl --user daemon-reload
+#           systemctl --user enable --now polywatch
+# Stops by itself after 7 days (timeout exits 124, which is not restarted); report: python -m polywatch.watch --report
+# Settings: optional %h/Blockchain_arbitrage/polywatch.env (PW_* variables; not in git)
+# Output:   logs/polywatch.sqlite, logs/polywatch_status.json, logs/polywatch.out
+
+[Unit]
+Description=Prediction-market gap watcher, one week (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Blockchain_arbitrage
+Environment=PYTHONUNBUFFERED=1
+EnvironmentFile=-%h/Blockchain_arbitrage/polywatch.env
+# systemd 237 (Ubuntu 18.04) has no StandardOutput=append:, so redirect through sh.
+ExecStart=/bin/sh -c 'mkdir -p logs && exec timeout 7d .venv-radar/bin/python -m polywatch.watch >> logs/polywatch.out 2>&1'
+Restart=on-failure
+RestartPreventExitStatus=124
+RestartSec=60
+MemoryMax=400M
+
+[Install]
+WantedBy=default.target
