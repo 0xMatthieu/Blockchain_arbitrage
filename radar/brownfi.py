@@ -40,7 +40,7 @@ from radar.chain import Rpc
 
 logger = logging.getLogger("brownfi")
 
-RPC_URLS = "https://rpc.mainnet.chain.robinhood.com,https://robinhood.daybreak-rpc.network"
+RPC_URLS = "https://rpc.mainnet.chain.robinhood.com"  # daybreak caps eth_getLogs at 2,000 blocks
 FACTORY = "0x831880Bd3b331249DF63bacC6e21495e5e8f1eAA"
 USDG = "0x5fc5360d0400a0fd4f2af552add042d716f1d168"
 HORIZONS = (0, 60)
