@@ -20,7 +20,8 @@ ExecStart=/bin/sh -c 'mkdir -p logs && exec timeout 7d .venv-radar/bin/python -m
 Restart=on-failure
 RestartPreventExitStatus=124
 RestartSec=60
-MemoryMax=400M
+# The hourly Kalshi market-list reload (about 140k markets parsed) peaks near 400 MB.
+MemoryMax=700M
 
 [Install]
 WantedBy=default.target
