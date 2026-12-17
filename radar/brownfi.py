@@ -8,7 +8,8 @@ pool's LPs lose.
 The market reference is the chain's own Uniswap v3 pools, not Pyth: Hermes needs an API key since August 2026 and
 its plans do not grant the tokenized-stock feeds BrownFi uses (Crypto.NVDAX/USD...). For each token the reference
 is its most liquid Uniswap v3 pool against USDG (USDG = $1); its price at any moment is the sqrtPriceX96 of its last
-Swap event. Uniswap trades raw tokens, so no uiMultiplier is involved.
+Swap event. Log timestamps come from eth_getBlockByNumber (this RPC returns blockTimestamp = 0x0 in logs): exact for
+BrownFi swap blocks, interpolated on a 1,000-block grid for the reference swaps. Uniswap trades raw tokens, so no uiMultiplier is involved.
 
 For every BrownFi swap in the window this measures:
   staleness   the Pyth price the swap used vs the reference just before the swap's block, in bps
@@ -47,6 +48,7 @@ HORIZONS = (0, 60)
 PRE_S, POST_S = 300, 120  # reference window around each swap
 REF_MAX_AGE_S = 300       # older reference prices are not used
 LOG_CHUNK = 20_000         # blocks per eth_getLogs on the reference pools
+TS_GRID = 1_000            # blocks between sampled timestamps (about 100 s)
 V3_SWAP = "0x" + keccak(text="Swap(address,address,int256,int256,uint160,uint128,int24)").hex()
 Q64 = 2 ** 64
 SWAP = "0x" + keccak(text="Swap(address,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,uint256,"
@@ -62,6 +64,8 @@ class Study:
     def __init__(self, pools_db: str) -> None:
         self.rpc = Rpc(RPC_URLS)
         self.pools_db = pools_db
+        self._ts: Dict[int, int] = {}
+        self._ts_keys: List[int] = []
 
     def view(self, to: str, sig: str, out: List[str], types=(), args=()):
         data = _sel(sig) + (encode(list(types), list(args)).hex() if types else "")
@@ -123,6 +127,25 @@ class Study:
                 refs[t] = {"pool": best[0], "token_is_0": t < USDG}
         return refs
 
+    def load_timestamps(self, blocks: List[int]) -> None:
+        """Timestamps of `blocks` (exact), kept sorted for interpolation by ts()."""
+        blocks = sorted(set(blocks) - set(self._ts))
+        for i in range(0, len(blocks), 200):
+            part = blocks[i:i + 200]
+            for b, r in zip(part, self.rpc.batch([("eth_getBlockByNumber", [hex(b), False]) for b in part], chunk=10)):
+                if r:
+                    self._ts[b] = int(r["timestamp"], 16)
+        self._ts_keys = sorted(self._ts)
+
+    def ts(self, block: int) -> float:
+        if block in self._ts:
+            return self._ts[block]
+        i = bisect.bisect_left(self._ts_keys, block)
+        lo, hi = self._ts_keys[max(0, i - 1)], self._ts_keys[min(len(self._ts_keys) - 1, i)]
+        if hi == lo:
+            return self._ts[lo]
+        return self._ts[lo] + (self._ts[hi] - self._ts[lo]) * (block - lo) / (hi - lo)
+
     def ref_series(self, pool: str, windows: List[tuple]) -> List[tuple]:
         """(timestamp, block, logIndex, sqrtPriceX96) of the pool's swaps inside the block windows, sorted."""
         todo = [(x, min(b, x + LOG_CHUNK - 1)) for a, b in windows for x in range(a, b + 1, LOG_CHUNK)]
@@ -139,7 +162,8 @@ class Study:
                     continue
                 for lg in logs:
                     sqrt_p = int(lg["data"][2 + 64 * 2:2 + 64 * 3], 16)
-                    out.append((int(lg["blockTimestamp"], 16), int(lg["blockNumber"], 16), int(lg["logIndex"], 16), sqrt_p))
+                    bn = int(lg["blockNumber"], 16)
+                    out.append((self.ts(bn), bn, int(lg["logIndex"], 16), sqrt_p))
         return sorted(set(out))
 
     def run(self, hours: float) -> dict:
@@ -156,6 +180,8 @@ class Study:
                     swaps.append((p, lg))
         logger.info("%d swaps in %.0f h on %d pairs (blocks %d-%d, %.1f blocks/s)", len(swaps), hours, len(pairs),
                     start, head, bps)
+        self.load_timestamps([int(lg["blockNumber"], 16) for _, lg in swaps] + list(range(start, head + 1, TS_GRID)) + [head])
+        logger.info("%d block timestamps loaded", len(self._ts))
         tokens = sorted({t for m in pairs.values() for t in m["tokens"]})
         refs = self.references(tokens)
         logger.info("references: %s", {pairs_sym(pairs, t): r["pool"] for t, r in refs.items()})
@@ -199,7 +225,10 @@ class Study:
             v = decode(["uint256"] * 12, bytes.fromhex(lg["data"][2:]))
             a_in, a_out = (v[0], v[1]), (v[2], v[3])
             used = (v[6] / Q64, v[7] / Q64)
-            t, bn = int(lg["blockTimestamp"], 16), int(lg["blockNumber"], 16)
+            bn = int(lg["blockNumber"], 16)
+            t = self._ts.get(bn)
+            if t is None:
+                continue
             d = meta["decimals"]
             px = {}
             for h in HORIZONS:
