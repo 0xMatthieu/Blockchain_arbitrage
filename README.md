@@ -169,6 +169,25 @@ Settings (env): `RADAR_MIN_PROFIT_USD` (1), `RADAR_MIN_DEPTH_USD` (2000), `RADAR
 
 ---
 
+## Prediction-market gaps (`polywatch/`)
+
+Read-only watcher of Polymarket and Kalshi order books (public endpoints only, no account, no orders). It records
+complete-set gaps on Polymarket (buy one YES of every outcome of an exhaustive negRisk event for less than $1, or
+sell a set for more than $1) and cross-venue gaps between matched Polymarket and Kalshi markets, sized by walking
+the books after each venue's taker fee, with days to resolution and the annualised return. Cross-venue pairs are
+NOT risk-free: the venues can resolve look-alike markets differently; `polywatch/matches.json` holds manual pairs
+and a block list.
+
+```bash
+python -m polywatch.watch            # poll every ~45 s (PW_* env settings)
+python -m polywatch.watch --report   # episodes, durations, profit at executable size, apr>=20% column
+```
+
+A 10-minute trial (17 Dec 2026, about 9,700 Polymarket books per poll) found only carry: sets priced below $1 because
+money is locked until resolution (about 0.2-2% a year), no mispricing.
+
+---
+
 ## Withdrawing Profits
 
 To withdraw tokens from the contract back to your wallet:

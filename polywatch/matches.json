@@ -1,0 +1,5 @@
+{
+  "_help": "Manual Polymarket <-> Kalshi pairs. polymarket: conditionId (0x...) or market slug; kalshi: market ticker. invert: true when Polymarket YES pays on the same outcome as Kalshi NO. Only add a pair after reading BOTH venues' resolution rules: same source, same cut-off time, same tie/cancel handling. 'block' removes an auto-matched pair.",
+  "pairs": [],
+  "block": []
+}
