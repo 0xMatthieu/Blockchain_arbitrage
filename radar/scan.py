@@ -113,6 +113,7 @@ class Radar:
         self.last_block = int((self.db.execute("SELECT v FROM meta WHERE k='last_block'").fetchone() or ["0"])[0])
         self.started_at = now_iso()
         self._recheck_stable()
+        self._recheck_sol_fees()
         self._usd_cache: Dict[str, Optional[float]] = {}
         self.running = True
 
@@ -193,6 +194,7 @@ class Radar:
                 if 0 < bps < 1000:  # Aerodrome/Velodrome factories return basis points
                     p["fee"], p["fee_known"] = bps / 10_000, 1
                     self._save_pool(p, block)
+        self._quote_fees([a for a, k in other if k == "sol"])
         for pid in v4:
             p = {"addr": pid, "kind": "v4", "ok": 0}
             for i in range(len(V4_POSITION_MANAGERS)):
@@ -228,8 +230,55 @@ class Radar:
         self.counters["stable_unchecked"] = len(rows)
         self.db.commit()
 
+    def _recheck_sol_fees(self) -> None:
+        """At start: measure the still guessed fees of volatile Solidly pools that share their pair with another pool."""
+        rows = [a for a, p in self.pools.items() if p["kind"] == "sol" and p.get("pair") and not p.get("stable")
+                and not p.get("fee_known") and len(self.pair_pools[p["pair"]]) > 1]
+        self.counters["sol_fees_unmeasured"] = len(self._quote_fees(rows))
+        self.db.commit()
+
+    def _quote_fees(self, addrs: Sequence[str], rounds: int = 2) -> List[str]:
+        """Measure the fee of volatile Solidly pools from their own getAmountOut(); returns the pools left unmeasured.
+
+        Some forks have no getFee() on the factory, so the fee stored at discovery is a guess (0.3% for a pool
+        that charges 1.05%, say). A pool that gives no consistent quote keeps the fee it had.
+        """
+        todo = [a for a in addrs if self.pools[a].get("ok") and not self.pools[a].get("stable")]
+        for _ in range(rounds):  # unanswered calls, or a swap between the two reads
+            if not todo:
+                break
+            sized = {}
+            for a, out in zip(todo, self.rpc.batch([self.rpc.eth_call(a, "0x" + SEL["getReserves"]) for a in todo])):
+                w = amm.words(out) if out and out != "0x" else []
+                if len(w) >= 2 and min(w[:2]) >= 10_000_000:  # smaller: integer rounding would hide the fee
+                    sized[a] = (w[0] // 1000, w[1] // 1000)
+            calls = []
+            for a, (dx, dy) in sized.items():
+                calls.append(self.rpc.eth_call(a, "0x" + SEL["getReserves"]))
+                for amount, token in ((dx, self.pools[a]["token0"]), (dy, self.pools[a]["token1"])):
+                    calls.append(self.rpc.eth_call(a, "0x" + SEL["getAmountOut"] + encode(["uint256", "address"], [amount, token]).hex()))
+            outs = self.rpc.batch(calls) if calls else []
+            for i, (a, (dx, dy)) in enumerate(sized.items()):
+                try:
+                    res, q0, q1 = (amm.words(o) for o in outs[3 * i:3 * i + 3])
+                    fee = amm.implied_fee(res[0], res[1], dx, q0[0], dy, q1[0])
+                except (ValueError, IndexError):
+                    continue
+                if fee is None:
+                    continue
+                todo.remove(a)
+                p = self.pools[a]
+                if abs(fee - p["fee"]) > 1.5e-5:  # beyond rounding
+                    p["fee"] = fee
+                    self.counters["fees_changed"] += 1
+                p["fee_known"] = 1
+                self.db.execute("UPDATE pools SET fee=?, fee_known=1 WHERE addr=?", (p["fee"], a))
+        return todo
+
     def _refresh_fees(self, addrs: Sequence[str]) -> None:
-        """Re-read the fee of concentrated pools: many (Algebra, some V3 forks) change it swap by swap."""
+        """Re-read the fee of concentrated pools (many, such as Algebra and some V3 forks, change it swap by swap)
+        and measure that of Solidly pools."""
+        self._quote_fees([a for a in addrs if self.pools[a]["kind"] == "sol"])
         cl = [a for a in addrs if self.pools[a]["kind"] in ("v3", "pcs3")]
         calls = [self.rpc.eth_call(a, "0x" + SEL["globalState" if self.pools[a].get("fee_known") == 0 else "fee"]) for a in cl]
         for a, out in zip(cl, self.rpc.batch(calls) if calls else []):

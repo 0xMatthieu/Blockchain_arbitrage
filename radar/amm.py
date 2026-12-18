@@ -69,6 +69,22 @@ def best_arb(pool_a: Tuple[float, float, float], pool_b: Tuple[float, float, flo
     return {"buy": 1, "sell": 0, "input0": a2, "profit0": p2}
 
 
+def implied_fee(x: int, y: int, dx: int, out_y: int, dy: int, out_x: int) -> Optional[float]:
+    """Fee of a constant-product pool from its own quotes: dx of token0 -> out_y, and dy of token1 -> out_x.
+
+    None unless both directions agree: that rejects a pool that is not x*y=k, and reserves read at another
+    block than the quotes (which move the two results apart in opposite directions).
+    """
+    if min(x, y, dx, dy) <= 0 or not 0 < out_y < y or not 0 < out_x < x:
+        return None
+    f0 = 1 - out_y * x / (dx * (y - out_y))
+    f1 = 1 - out_x * y / (dy * (x - out_x))
+    fee = (f0 + f1) / 2
+    if abs(f0 - f1) > 5e-4 or not -1e-5 < fee < 0.5:
+        return None
+    return max(round(fee, 5), 0.0)
+
+
 INF = float("inf")
 
 

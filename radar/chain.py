@@ -81,7 +81,7 @@ PUBLIC_CONTRACTS.update(CHAIN["routers"])
 # --- call selectors -----------------------------------------------------------------------------
 SEL = {name: selector(sig) for name, sig in {
     "token0": "token0()", "token1": "token1()", "fee": "fee()", "stable": "stable()", "factory": "factory()",
-    "getReserves": "getReserves()", "slot0": "slot0()", "liquidity": "liquidity()",
+    "getReserves": "getReserves()", "getAmountOut": "getAmountOut(uint256,address)", "slot0": "slot0()", "liquidity": "liquidity()",
     "decimals": "decimals()", "symbol": "symbol()", "getFee": "getFee(address,bool)",
     "poolKeys": "poolKeys(bytes25)", "tickSpacing": "tickSpacing()",
     "globalState": "globalState()",  # Algebra pools (Camelot, Kittenswap...): price, tick, fee instead of slot0/fee
