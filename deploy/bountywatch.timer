@@ -1,0 +1,12 @@
+# Runs bountywatch.service every 3 hours (5 public pages per pass), and 5 minutes after boot.
+[Unit]
+Description=Audit contest and bug bounty listing watcher, every 3 hours
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=3h
+RandomizedDelaySec=10min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

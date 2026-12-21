@@ -1,0 +1,17 @@
+# Audit-contest and bug-bounty listing watcher (python -m bountywatch.watch): one pass, started by bountywatch.timer.
+# Install:  cp deploy/bountywatch.service deploy/bountywatch.timer ~/.config/systemd/user/ && systemctl --user daemon-reload
+#           systemctl --user enable --now bountywatch.timer
+# Report:   .venv-radar/bin/python -m bountywatch.watch --report
+# Output:   logs/bountywatch.sqlite, logs/bountywatch_events.jsonl, logs/bountywatch.out
+
+[Unit]
+Description=Audit contest and bug bounty listing watcher, one pass (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Blockchain_arbitrage
+Environment=PYTHONUNBUFFERED=1
+# systemd 237 (Ubuntu 18.04) has no StandardOutput=append:, so redirect through sh.
+ExecStart=/bin/sh -c 'mkdir -p logs && exec timeout 5m .venv-radar/bin/python -m bountywatch.watch >> logs/bountywatch.out 2>&1'
