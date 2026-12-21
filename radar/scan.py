@@ -29,6 +29,7 @@ import os
 import signal
 import sqlite3
 import time
+from bisect import bisect_right
 from collections import defaultdict
 from datetime import datetime, timezone
 from pathlib import Path
@@ -101,6 +102,7 @@ class Radar:
         self.tokens: Dict[str, dict] = {r[0]: {"symbol": r[1], "decimals": r[2]} for r in self.db.execute("SELECT * FROM tokens")}
         self.pools: Dict[str, dict] = {}
         self.pair_pools: Dict[Tuple[str, str], Set[str]] = defaultdict(set)
+        self._missing_tokens: Set[str] = set()   # tokens of usable pools without metadata yet
         for r in self.db.execute("SELECT addr, kind, token0, token1, fee, fee_known, stable, hooks, ok, created_block, spacing FROM pools"):
             self._index_pool({"addr": r[0], "kind": r[1], "token0": r[2], "token1": r[3], "fee": r[4], "fee_known": r[5],
                               "stable": r[6], "hooks": r[7], "ok": r[8], "created_block": r[9], "spacing": r[10]})
@@ -120,6 +122,10 @@ class Radar:
     # -- registry --------------------------------------------------------------------------------
     def _index_pool(self, p: dict) -> None:
         self.pools[p["addr"]] = p
+        if p.get("ok"):
+            # Tracked here, not by scanning every pool per block: that scan grew with the pool count
+            # (100k+ on Base) until it alone took longer than a 0.2 s block.
+            self._missing_tokens.update(canon(t) for t in (p.get("token0"), p.get("token1")) if t and canon(t) not in self.tokens)
         if p.get("ok") and p.get("token0") and p.get("token1"):
             a, b = sorted((canon(p["token0"]), canon(p["token1"])))
             if a != b:
@@ -313,11 +319,10 @@ class Radar:
                 self.db.execute("UPDATE pools SET spacing=? WHERE addr=?", (p["spacing"], addr))
 
     def _register_tokens(self, block: int) -> None:
-        missing = {canon(t) for p in self.pools.values() if p.get("ok") for t in (p.get("token0"), p.get("token1")) if t} - set(self.tokens)
-        missing.discard(None)
+        missing = sorted(t for t in self._missing_tokens if t not in self.tokens)
+        self._missing_tokens.clear()
         if not missing:
             return
-        missing = sorted(missing)
         calls = [c for t in missing for c in (self.rpc.eth_call(t, "0x" + SEL["decimals"]), self.rpc.eth_call(t, "0x" + SEL["symbol"]))]
         out = self.rpc.batch(calls)
         for i, t in enumerate(missing):
@@ -387,8 +392,8 @@ class Radar:
         self._usd_cache[token] = v
         return v
 
-    def depth_usd(self, addr: str) -> float:
-        p, o = self.pools[addr], self.oriented(addr)
+    def depth_usd(self, addr: str, o: Optional[tuple] = None) -> float:
+        p, o = self.pools[addr], o or self.oriented(addr)
         if not o:
             return 0.0
         best = 0.0
@@ -403,22 +408,34 @@ class Radar:
         da, db = self.tokens.get(a, {}).get("decimals"), self.tokens.get(b, {}).get("decimals")
         if da is None or db is None:
             return None
-        usable = [p for p in self.pair_pools.get(pair, ()) if self.oriented(p) and self.depth_usd(p) >= MIN_DEPTH_USD]
+        usable = []   # (price b per a, pool, oriented), sorted by price
+        for addr in self.pair_pools.get(pair, ()):
+            o = self.oriented(addr)
+            if o and o[0] > 0 and o[1] > 0 and o[2] > 0 and self.depth_usd(addr, o) >= MIN_DEPTH_USD:
+                usable.append((o[1] / o[0], addr, o))
+        if len(usable) < 2:
+            return None
         if self.usd(a):
             to_usd = lambda amount, pool: amount / 10 ** da * self.usd(a)
         elif self.usd(b):
             to_usd = lambda amount, pool: amount * amm.mid_price(pool[0], pool[1]) / 10 ** db * self.usd(b)
         else:
             return None
+        # Buying in pool i and selling in pool j pays only if P_j * g_i * g_j > P_i (amm.best_route: k > m), so
+        # with pools sorted by price, pool i needs comparing only with pools priced above P_i / (g_i * g_max).
+        # Exact pruning: busy pairs (WETH/USDC: 200+ pools) made the all-pairs loop the per-block bottleneck.
+        usable.sort(key=lambda u: u[0])
+        prices = [u[0] for u in usable]
+        g_max = max(u[2][2] for u in usable)
         best = None
-        for i in range(len(usable)):
-            for j in range(i + 1, len(usable)):
-                pi, pj = self.oriented(usable[i]), self.oriented(usable[j])
+        for i, (price_i, pool_i, pi) in enumerate(usable):
+            for j in range(bisect_right(prices, price_i / (pi[2] * g_max), lo=i + 1), len(usable)):
+                pool_j, pj = usable[j][1], usable[j][2]
                 upper = amm.best_arb(pi[:3], pj[:3])
                 if not upper:
                     continue
                 bounded = amm.best_arb_bounded(pi, pj)
-                pools = (usable[i], usable[j])
+                pools = (pool_i, pool_j)
                 gap = {"profit_usd": to_usd(upper["profit0"], pi), "bounded_usd": to_usd(bounded["profit0"], pi) if bounded else 0.0,
                        "buy_pool": pools[upper["buy"]], "sell_pool": pools[upper["sell"]],
                        "approx": int(any(self.pools[p]["kind"] in CL_KINDS for p in pools))}
