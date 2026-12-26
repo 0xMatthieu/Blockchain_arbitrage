@@ -1,0 +1,17 @@
+# Zama bounty change watcher (python -m zamawatch.watch): one pass, started by zamawatch.timer. Read-only RPC + Sourcify.
+# Install:  cp deploy/zamawatch.service deploy/zamawatch.timer ~/.config/systemd/user/ && systemctl --user daemon-reload
+#           systemctl --user enable --now zamawatch.timer
+# Report:   .venv-radar/bin/python -m zamawatch.watch --report
+# Output:   logs/zamawatch.sqlite, logs/zamawatch_events.jsonl, logs/zamawatch_src/, logs/zamawatch.out
+
+[Unit]
+Description=Zama bounty change watcher, one pass (read-only)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/Blockchain_arbitrage
+Environment=PYTHONUNBUFFERED=1
+# systemd 237 (Ubuntu 18.04) has no StandardOutput=append:, so redirect through sh.
+ExecStart=/bin/sh -c 'mkdir -p logs && exec timeout 5m .venv-radar/bin/python -m zamawatch.watch >> logs/zamawatch.out 2>&1'

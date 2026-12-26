@@ -1,0 +1,12 @@
+# Runs zamawatch.service every hour (~110 public RPC reads per pass), and 6 minutes after boot.
+[Unit]
+Description=Zama bounty change watcher, every hour
+
+[Timer]
+OnBootSec=6min
+OnUnitActiveSec=1h
+RandomizedDelaySec=5min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
